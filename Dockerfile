@@ -1,3 +1,4 @@
+# syntax=docker/dockerfile:1.7
 # Base images are pinned by digest (@sha256): the tag is only a label.
 # To update one: docker buildx imagetools inspect <tag> and paste the new digest.
 # Multi-stage build for smaller final image
@@ -56,13 +57,18 @@ RUN if [ "$GPU" = "1" ]; then LOCK=requirements-gpu.lock; else LOCK=requirements
 # final stage installs, so both stages must stay on the same Debian release.
 FROM rust:1-slim-trixie@sha256:7eab7ce19273ce785e0ca7578bdf7bc1fcbae621775a8197379a04c9f6e03cd5 AS osrender
 ARG GPU=0
-COPY osrender /src/osrender
-RUN mkdir -p /out && if [ "$GPU" = "1" ]; then \
+# Install build deps BEFORE copying source so edits under osrender/ never re-run apt-get.
+RUN if [ "$GPU" = "1" ]; then \
       apt-get update && apt-get install -y --no-install-recommends \
         pkg-config clang libclang-dev libavcodec-dev libavformat-dev libavutil-dev \
-        libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev \
-      && rm -rf /var/lib/apt/lists/* \
-      && cd /src/osrender && cargo build --release --locked \
+        libavfilter-dev libavdevice-dev libswscale-dev libswresample-dev libass-dev \
+      && rm -rf /var/lib/apt/lists/*; \
+    fi
+COPY osrender /src/osrender
+RUN --mount=type=cache,id=openshorts-cargo-reg,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=openshorts-osrender-target,target=/src/osrender/target,sharing=locked \
+    mkdir -p /out && if [ "$GPU" = "1" ]; then \
+      cd /src/osrender && cargo build --release --locked \
       && cp target/release/osrender /out/; \
     fi
 
@@ -79,6 +85,7 @@ WORKDIR /app
 # (issue #89). libass shapes and orders RTL text itself once a font has the glyphs.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
+    espeak-ng \
     curl \
     libgl1 \
     libglib2.0-0 \
@@ -102,15 +109,35 @@ RUN curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
 COPY --from=denoland/deno:bin@sha256:b507583d3c68ba69f3ed2ce5969ae5b8b70f43421c781279c7aea06435263543 /deno /usr/local/bin/deno
 
 # Helper token provider, baked in as a local Node script (no separate service).
-RUN git clone --depth 1 https://github.com/Brainicism/bgutil-ytdlp-pot-provider /opt/bgutil-provider \
-    && cd /opt/bgutil-provider/server \
-    && npm install --no-audit --no-fund \
+# Pinned to a commit, installed from its lockfile: it runs on every YouTube
+# download in the container that holds the keys, so a build must not take
+# whatever the default branch holds that day. To update: set the new commit
+# (its server/package.json version must match BGUTIL_VERSION below).
+ARG BGUTIL_COMMIT=26475e9d3665b972c4aeb83b4dbaafcf64b88438
+RUN mkdir -p /opt/bgutil-provider && cd /opt/bgutil-provider \
+    && git init -q \
+    && git remote add origin https://github.com/Brainicism/bgutil-ytdlp-pot-provider \
+    && git fetch -q --depth 1 origin "$BGUTIL_COMMIT" \
+    && git -c advice.detachedHead=false checkout -q FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "$BGUTIL_COMMIT" \
+    && cd server \
+    && npm ci --no-audit --no-fund \
     && npx tsc \
     && npm cache clean --force
 ENV BGUTIL_SCRIPT_PATH=/opt/bgutil-provider/server/build/generate_once.js
 
 # Copy virtual env from builder
 COPY --from=builder /opt/venv /opt/venv
+COPY requirements-local-voice.txt requirements-cpu.lock /tmp/local-voice/
+ARG LOCAL_VOICE=0
+RUN if [ "$LOCAL_VOICE" = "1" ]; then /opt/venv/bin/pip install --no-cache-dir \
+      -r /tmp/local-voice/requirements-local-voice.txt -c /tmp/local-voice/requirements-cpu.lock \
+      && /opt/venv/bin/pip check; fi
+COPY requirements-obs-voice.txt /tmp/obs-voice/requirements.txt
+ARG OBS_VOICE=0
+RUN if [ "$OBS_VOICE" = "1" ]; then /opt/venv/bin/pip install --no-cache-dir \
+      -r /tmp/obs-voice/requirements.txt -c /tmp/local-voice/requirements-cpu.lock \
+      && /opt/venv/bin/pip check; fi
 # Empty on CPU builds.
 COPY --from=osrender /out/ /usr/local/bin/
 ENV PATH="/opt/venv/bin:$PATH"
@@ -124,10 +151,24 @@ ENV LD_LIBRARY_PATH=/opt/venv/lib/python3.11/site-packages/nvidia/cublas/lib:/op
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,video,utility
 
 # Latest yt-dlp (nightly — it updates frequently) plus its helper plugin.
-RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]" bgutil-ytdlp-pot-provider
+# A cached layer keeps the build it was made with, so the floor is raised
+# whenever YouTube ships a player the installed build cannot read (the JS
+# challenges fail and every format goes missing).
+# yt-dlp itself floats on purpose (above); its plugin is pinned to the
+# provider's version, and pip check refuses a build where the upgrade broke a
+# locked package's requirements.
+ARG BGUTIL_VERSION=2.0.2
+RUN pip install --upgrade --pre --no-cache-dir "yt-dlp[default]>=2026.11.23" \
+        "bgutil-ytdlp-pot-provider==${BGUTIL_VERSION}" \
+    && pip check
 
-# Copy application code
-COPY . .
+# Create non-root user before COPY so COPY --chown avoids duplicating the full /app layer.
+RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
+
+# Copy application code directly owned by appuser
+COPY --chown=appuser:appuser . .
+# Patches the installed protobuf (in /opt/venv, not /app): runs as root.
+RUN python scripts/patch_legacy_protobuf.py
 
 # Every ffmpeg the app starts goes through bin/ffmpeg, which caps its decoder
 # and filter threads (docs/architecture/jobs-and-deploys.md). Uncapped, each
@@ -142,15 +183,11 @@ RUN mkdir -p /usr/local/share/fonts/openshorts \
     && cp fonts/openshorts-fontmap.conf /etc/fonts/conf.d/60-openshorts.conf \
     && fc-cache -f
 
-# Create a non-root user (Moved up)
-RUN groupadd -r appuser && useradd -r -g appuser -d /app -s /sbin/nologin appuser
-
 # Create directories including Ultralytics cache config. /app/.cache/huggingface
 # exists in-image (appuser-owned via the chown below) so a persistent volume
 # mounted there inherits writable ownership for the ASR model downloads.
-RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /tmp/Ultralytics
-# Fix permissions: /app for code/uploads, /tmp/Ultralytics for AI cache
-RUN chown -R appuser:appuser /app /tmp/Ultralytics
+RUN mkdir -p /app/uploads /app/output /app/.cache/huggingface /tmp/Ultralytics \
+    && chown appuser:appuser /app /app/uploads /app/output /app/.cache /app/.cache/huggingface /tmp/Ultralytics
 
 # Switch to non-root user
 USER appuser
@@ -179,7 +216,7 @@ EXPOSE 8000
 # for this: when the Coolify health check is enabled it replaces this
 # HEALTHCHECK with its own curl/wget command, and an image without either
 # reports unhealthy forever and every deploy rolls back (2026-08-25).
-HEALTHCHECK --interval=5s --timeout=3s --start-period=30s --retries=2 \
+HEALTHCHECK --interval=3s --timeout=3s --start-period=5s --retries=10 \
   CMD curl -sf http://127.0.0.1:8000/health/ready > /dev/null || exit 1
 
 # serve.py starts uvicorn with exactly those flags: one process by default,

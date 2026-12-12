@@ -174,6 +174,7 @@ def fake_faster_whisper(monkeypatch):
         def __init__(self, model_size, device=None, compute_type=None, **kwargs):
             self.model_size = model_size
             self.device = device
+            self.compute_type = compute_type
             self.kwargs = kwargs
             created.append(self)
 
@@ -213,6 +214,130 @@ def test_run_whisper_transcription_materializes_segments(fake_faster_whisper, mo
     assert info.language == "es"
 
 
+@pytest.mark.parametrize("configured,expected", [(None, "small"), ("base", "base")])
+def test_whisper_retries_a_lazy_cuda_failure_with_lightweight_cpu_model(
+    fake_faster_whisper, monkeypatch, configured, expected,
+):
+    monkeypatch.setenv("WHISPER_DEVICE", "cuda")
+    monkeypatch.setenv("WHISPER_MODEL", "large-v3-turbo")
+    monkeypatch.setenv("WHISPER_COMPUTE", "float16")
+    monkeypatch.delenv("WHISPER_CPU_FALLBACK_MODEL", raising=False)
+    if configured:
+        monkeypatch.setenv("WHISPER_CPU_FALLBACK_MODEL", configured)
+    monkeypatch.setattr(tb, "_whisper_force_cpu", False)
+    config = sys.modules["faster_whisper"]
+    original_transcribe = config.WhisperModel.transcribe
+
+    def transcribe(self, source, **params):
+        def failed_segments():
+            raise RuntimeError("Library libcudnn_ops.so.9 could not be loaded")
+            yield
+
+        if self.device == "cuda":
+            return failed_segments(), SimpleNamespace(language="en")
+        return original_transcribe(self, source, **params)
+
+    monkeypatch.setattr(config.WhisperModel, "transcribe", transcribe)
+    segments, info = tb.run_whisper_transcription("source.mp4")
+    assert len(segments) == 1 and info.language == "es"
+    assert [(m.model_size, m.device, m.compute_type) for m in fake_faster_whisper] == [
+        ("large-v3-turbo", "cuda", "float16"),
+        (expected, "cpu", "int8"),
+    ]
+
+
+def test_batched_whisper_preserves_word_timestamps(fake_faster_whisper, monkeypatch):
+    calls = []
+
+    class Pipeline:
+        def __init__(self, model):
+            pass
+
+        def transcribe(self, source, **params):
+            calls.append(params)
+            words = [SimpleNamespace(start=42.25, end=42.60, word=" hello")]
+            segment = SimpleNamespace(start=42.25, end=43.0, text=" hello", words=words)
+            return iter([segment]), SimpleNamespace(duration=90, language="en")
+
+    monkeypatch.setattr(sys.modules["faster_whisper"], "BatchedInferencePipeline", Pipeline,
+                        raising=False)
+    monkeypatch.setenv("WHISPER_BATCH_SIZE", "4")
+    transcript = tb._transcribe_with_whisper("source.mp4")
+    assert calls[0]["batch_size"] == 4 and calls[0]["word_timestamps"] is True
+    assert calls[0]["chunk_length"] == 12 and calls[0]["without_timestamps"] is False
+    assert transcript["segments"][0]["words"] == [
+        {"word": " hello", "start": 42.25, "end": 42.60},
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["runtime error", "empty", "incomplete"])
+def test_batched_whisper_recovers_on_sequential_decode(monkeypatch, outcome):
+    calls = []
+
+    def decode(source, *, batch_size=1, **params):
+        calls.append(batch_size)
+        if batch_size > 1:
+            if outcome == "runtime error":
+                raise RuntimeError("CUDA failed to allocate the batch")
+            result = [] if outcome == "empty" else [SimpleNamespace(start=0, end=6)]
+            return result, SimpleNamespace(duration_after_vad=60)
+        return ["sequential segment"], None
+
+    monkeypatch.setattr(tb, "_run_whisper_once", decode)
+    assert tb.run_whisper_transcription("source.mp4", batch_size=4)[0] == ["sequential segment"]
+    assert calls == [4, 1]
+
+
+def test_whisper_retries_with_ffmpeg_when_pyav_changes_its_signature(monkeypatch):
+    class Model:
+        def transcribe(self, source, **params):
+            if isinstance(source, str):
+                raise TypeError("open() got an unexpected keyword argument 'metadata_errors'")
+            assert source.tolist() == [0.0, 0.5]
+            return iter([SimpleNamespace(end=1.0)]), SimpleNamespace(language="en")
+
+    def ffmpeg(command, **kwargs):
+        assert command[0] == "ffmpeg" and "0:a:0" in command
+        return SimpleNamespace(returncode=0, stdout=b"\x00\x00\x00\x40")
+
+    monkeypatch.setattr(tb, "_get_whisper_model", lambda: (Model(), "cpu"))
+    monkeypatch.setattr(tb.subprocess, "run", ffmpeg)
+    segments, info = tb.run_whisper_transcription("source.mp4")
+    assert len(segments) == 1 and info.language == "en"
+
+
+def test_gpu_slot_needed_only_for_gpu_capable_backends(monkeypatch):
+    monkeypatch.setenv("WHISPER_DEVICE", "cpu")
+    monkeypatch.setenv("TRANSCRIBE_BACKEND", "whisper")
+    monkeypatch.setattr(tb, "onnxruntime_device", lambda: "cuda")
+    assert not tb.uses_gpu_for_transcription()
+    monkeypatch.setenv("TRANSCRIBE_BACKEND", "parakeet")
+    assert tb.uses_gpu_for_transcription()
+    monkeypatch.setattr(tb, "onnxruntime_device", lambda: "cpu")
+    assert not tb.uses_gpu_for_transcription()
+
+
+def test_audio_probe_keeps_decoding_errors_distinct_from_missing_audio(monkeypatch):
+    def fail(*args, check, **kwargs):
+        assert check
+        raise tb.subprocess.CalledProcessError(1, args)
+
+    monkeypatch.setattr(tb.subprocess, "run", fail)
+    assert tb._has_audio_stream("unreadable.mp4")
+
+
+def test_failed_parakeet_audio_decode_cleans_scratch_and_reports_ffmpeg(monkeypatch, tmp_path):
+    monkeypatch.setattr(tb.tempfile, "tempdir", str(tmp_path))
+
+    def fail(cmd, **kwargs):
+        raise tb.subprocess.CalledProcessError(1, cmd, stderr="Invalid input stream\n")
+
+    monkeypatch.setattr(tb.subprocess, "run", fail)
+    with pytest.raises(RuntimeError, match="Could not decode audio: Invalid input stream"):
+        tb._extract_wav("broken.mp4")
+    assert list(tmp_path.iterdir()) == []
+
+
 # --- release_models: the API process must not keep the models resident ------
 
 class _FakeCT2:
@@ -239,6 +364,17 @@ def test_release_models_drops_both_singletons_and_unloads_whisper(monkeypatch):
     assert tb._whisper_model is None and tb._whisper_key is None
     assert tb._parakeet_model is None
     assert whisper.model.unloaded  # ctranslate2 frees VRAM on unload, not on GC
+
+
+def test_release_models_leaves_an_in_use_cpu_decoder_alive(monkeypatch):
+    whisper = _FakeWhisper()
+    monkeypatch.setattr(tb, "_whisper_model", whisper)
+    monkeypatch.setattr(tb, "_whisper_key", ("small", "cpu", "int8"))
+
+    tb.release_models()
+
+    assert tb._whisper_model is None
+    assert not whisper.model.unloaded
 
 
 def test_release_models_hands_every_gate_slot_back():
@@ -498,13 +634,19 @@ def test_segment_drifted_by_language_script():
     assert tb._segment_drifted("Καλημέρα Марк", "el")
 
 
-def test_repair_replaces_only_drifted_segments(monkeypatch):
+def test_repair_replaces_only_drifted_segments(monkeypatch, tmp_path):
+    import wave
     import numpy as np
     calls = []
-    monkeypatch.setattr(tb, "_read_wav_16k", lambda path: np.zeros(16000 * 7, dtype=np.float32))
+    wav_path = str(tmp_path / "source.wav")
+    audio = np.zeros(16000 * 7, dtype="<i2")
+    audio[int(1.85 * 16000)] = 16384
+    with wave.open(wav_path, "wb") as f:
+        f.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        f.writeframes(audio.tobytes())
 
     def fake_span(audio, language):
-        calls.append((len(audio), language))
+        calls.append((len(audio), language, audio[0]))
         return "Today Mark is gonna tell his story.", [
             {"word": " Today", "start": 0.15, "end": 0.6},
             {"word": " story.", "start": 1.5, "end": 9.0},  # runs past the next segment
@@ -512,8 +654,8 @@ def test_repair_replaces_only_drifted_segments(monkeypatch):
 
     monkeypatch.setattr(tb, "_whisper_span", fake_span)
     t = _drift_transcript()
-    assert tb._repair_script_drift(t, "/tmp/x.wav") == 1
-    assert calls == [(int(4.15 * 16000) - int(1.85 * 16000), "en")]
+    assert tb._repair_script_drift(t, wav_path) == 1
+    assert calls == [(int(4.15 * 16000) - int(1.85 * 16000), "en", 0.5)]
     seg = t["segments"][1]
     assert seg["text"] == "Today Mark is gonna tell his story."
     assert seg["words"][0]["start"] == pytest.approx(2.0)
@@ -524,7 +666,7 @@ def test_repair_replaces_only_drifted_segments(monkeypatch):
 
 
 def test_repair_is_a_noop_without_drift(monkeypatch):
-    monkeypatch.setattr(tb, "_read_wav_16k", lambda path: pytest.fail("must not read audio"))
+    monkeypatch.setattr(tb, "_read_wav_span_16k", lambda *args: pytest.fail("must not read audio"))
     t = _drift_transcript()
     t["segments"].pop(1)
     assert tb._repair_script_drift(t, "/tmp/x.wav") == 0
@@ -532,7 +674,7 @@ def test_repair_is_a_noop_without_drift(monkeypatch):
 
 def test_repair_failure_keeps_parakeet_text(monkeypatch):
     import numpy as np
-    monkeypatch.setattr(tb, "_read_wav_16k", lambda path: np.zeros(16000 * 7, dtype=np.float32))
+    monkeypatch.setattr(tb, "_read_wav_span_16k", lambda *args: np.zeros(16000, dtype=np.float32))
 
     def boom(audio, language):
         raise RuntimeError("CUDA out of memory")
@@ -545,7 +687,7 @@ def test_repair_failure_keeps_parakeet_text(monkeypatch):
 
 # --- 18-nov-2026: two long videos jammed both host slots for an hour ---------
 
-class TestLongMediaAndEarlyRelease:
+class TestLongMediaSlots:
     def test_long_media_never_takes_the_last_slot(self, tmp_path):
         long_a = tb.host_asr_slot(slots=2, lock_dir=str(tmp_path), poll=0.01,
                                   media_seconds=3000, long_seconds=1800)
@@ -569,27 +711,18 @@ class TestLongMediaAndEarlyRelease:
         assert tb.host_asr_slot(slots=3, media_seconds=9999, long_seconds=0).usable_slots() == 3
         assert tb.host_asr_slot(slots=3, media_seconds=9999, long_seconds=1800).usable_slots() == 2
 
-    def test_release_host_slot_frees_it_before_the_block_ends(self, tmp_path):
-        with tb.host_asr_slot(slots=1, lock_dir=str(tmp_path), poll=0.01) as held:
-            assert tb._HELD_HOST_SLOT is held
-            tb.release_host_slot()
-            assert held._fh is None and tb._HELD_HOST_SLOT is None
-            with tb.host_asr_slot(slots=1, lock_dir=str(tmp_path), poll=0.01,
-                                  timeout=0.05) as other:
-                assert other._fh is not None
-        tb.release_host_slot()  # nothing held: a no-op
-
-    def test_whisper_on_the_cpu_hands_the_slot_back(self, tmp_path, monkeypatch):
+    def test_whisper_on_the_cpu_keeps_the_slot(self, tmp_path, monkeypatch):
+        # Its CUDA context stays on the card until the process exits: handing
+        # the slot back let the next process in to hit the same OOM.
         class _Model:
             def transcribe(self, path, **params):
-                assert tb._HELD_HOST_SLOT is None  # released before decoding
                 return iter([]), SimpleNamespace(duration=0, language="hi")
 
         monkeypatch.setattr(tb, "_whisper_force_cpu", True)
         monkeypatch.setattr(tb, "_get_whisper_model", lambda: (_Model(), "cpu"))
         with tb.host_asr_slot(slots=1, lock_dir=str(tmp_path), poll=0.01) as held:
             tb._run_whisper_once("x.mp4")
-            assert held._fh is None
+            assert held._fh is not None
 
     def test_whisper_on_the_gpu_keeps_the_slot(self, tmp_path, monkeypatch):
         class _Model:
@@ -679,3 +812,266 @@ def test_media_seconds_reads_the_container(monkeypatch):
     monkeypatch.setattr(tb.subprocess, "run",
                         lambda *a, **k: SimpleNamespace(stdout="N/A\n"))
     assert tb.media_seconds("x.mp4") is None
+
+
+# --- 18-nov-2026: prepare processes fell back to CPU whisper on the GPU host --
+
+class TestRequireGpu:
+    @pytest.fixture(autouse=True)
+    def _gpu_only(self, monkeypatch):
+        monkeypatch.setattr(tb, "_gpu_only", True)
+        monkeypatch.setattr(tb, "_whisper_force_cpu", False)
+        monkeypatch.setattr(tb, "_whisper_model", None)
+
+    def test_a_cuda_failure_raises_instead_of_going_to_the_cpu(self, monkeypatch):
+        calls = []
+
+        def once(path, **params):
+            calls.append(path)
+            raise RuntimeError("CUDA failed with error out of memory")
+        monkeypatch.setattr(tb, "_run_whisper_once", once)
+        monkeypatch.setattr(tb, "_card_free_mb", lambda: pytest.fail("it does not wait"))
+        with pytest.raises(tb.GpuUnavailable):
+            tb.run_whisper_transcription("x.mp4")
+        assert calls == ["x.mp4"]                # no second, CPU attempt
+        assert tb._whisper_force_cpu is False
+
+    def test_a_cpu_whisper_config_is_refused(self, monkeypatch):
+        monkeypatch.setattr(tb, "_whisper_device", lambda: "cpu")
+        monkeypatch.setattr(tb, "_get_whisper_model",
+                            lambda: pytest.fail("no model on the CPU"))
+        with pytest.raises(tb.GpuUnavailable):
+            tb._run_whisper_once("x.mp4")
+        with pytest.raises(tb.GpuUnavailable):
+            tb._whisper_span(None, "en")
+
+    def test_other_errors_are_not_turned_into_gpu_unavailable(self, monkeypatch):
+        def once(path, **params):
+            raise RuntimeError("bad input file")
+        monkeypatch.setattr(tb, "_run_whisper_once", once)
+        with pytest.raises(RuntimeError, match="bad input"):
+            tb.run_whisper_transcription("x.mp4")
+
+
+def test_without_require_gpu_a_cuda_failure_still_retries_on_the_cpu(monkeypatch):
+    monkeypatch.setattr(tb, "_gpu_only", False)
+    monkeypatch.setattr(tb, "_whisper_force_cpu", False)
+    monkeypatch.setattr(tb, "_card_free_mb", lambda: None)      # no card to read
+    calls = []
+
+    def once(path, **params):
+        calls.append(tb._whisper_force_cpu)
+        if not tb._whisper_force_cpu:
+            raise RuntimeError("CUDA failed with error out of memory")
+        return [], SimpleNamespace(duration=0, language="en")
+    monkeypatch.setattr(tb, "_run_whisper_once", once)
+    assert tb.run_whisper_transcription("x.mp4")[0] == []
+    assert calls == [False, True]
+
+
+# --- a full card is waited for, not left for the CPU ---------------------------
+
+OOM = "CUDA failed with error out of memory"
+ARENA = ("[ONNXRuntimeError] : 1 : FAIL : bfc_arena.cc:360 Failed to allocate "
+         "memory for requested buffer of size 4194304")
+
+
+def _card(monkeypatch, readings):
+    """The card's free MB, one reading per look; the last one stays."""
+    left = list(readings)
+    monkeypatch.setattr(tb, "_card_free_mb",
+                        lambda: left.pop(0) if len(left) > 1 else left[0])
+
+
+def test_the_wait_ends_when_the_card_has_room(monkeypatch, capsys):
+    _card(monkeypatch, [500, 900, 4000])
+    slept = []
+    assert tb.wait_for_card(3500, seconds=120, sleep=slept.append) is True
+    assert slept == [3.0, 3.0]
+    assert capsys.readouterr().out.count("waiting for room") == 1     # said once
+
+
+def test_the_wait_gives_up_and_never_starts_without_a_card(monkeypatch):
+    _card(monkeypatch, [500])
+    slept = []
+    assert tb.wait_for_card(3500, seconds=7, sleep=slept.append) is False
+    assert slept == [3.0, 3.0, 1.0]                                   # no longer than asked
+    assert tb.wait_for_card(3500, seconds=0, sleep=lambda s: pytest.fail("waited")) is False
+    _card(monkeypatch, [None])
+    assert tb.wait_for_card(3500, seconds=120, sleep=lambda s: pytest.fail("waited")) is False
+
+
+def _whisper_that_fails(monkeypatch, times):
+    monkeypatch.setattr(tb, "_gpu_only", False)
+    monkeypatch.setattr(tb, "_whisper_force_cpu", False)
+    monkeypatch.setattr(tb, "_whisper_model", None)
+    calls = []
+
+    def once(path, **params):
+        calls.append(tb._whisper_force_cpu)
+        if len(calls) <= times and not tb._whisper_force_cpu:
+            raise RuntimeError(OOM)
+        return [], SimpleNamespace(duration=0, language="id")
+    monkeypatch.setattr(tb, "_run_whisper_once", once)
+    return calls
+
+
+def test_whisper_tries_the_card_again_once_there_is_room(monkeypatch):
+    calls = _whisper_that_fails(monkeypatch, times=1)
+    _card(monkeypatch, [800, 5000])
+    monkeypatch.setattr(tb.time, "sleep", lambda s: None)
+    assert tb.run_whisper_transcription("x.mp4")[0] == []
+    assert calls == [False, False]                    # both on the card
+    assert tb._whisper_force_cpu is False
+
+
+def test_whisper_goes_to_the_cpu_when_the_room_never_comes(monkeypatch):
+    calls = _whisper_that_fails(monkeypatch, times=9)
+    _card(monkeypatch, [800])
+    monkeypatch.setattr(tb, "ASR_CARD_WAIT", 6.0)
+    monkeypatch.setattr(tb.time, "sleep", lambda s: None)
+    assert tb.run_whisper_transcription("x.mp4")[0] == []
+    assert calls == [False, True]                     # no second try on a full card
+
+
+def test_whisper_goes_to_the_cpu_when_the_second_try_fails_too(monkeypatch):
+    calls = _whisper_that_fails(monkeypatch, times=2)
+    _card(monkeypatch, [5000])
+    assert tb.run_whisper_transcription("x.mp4")[0] == []
+    assert calls == [False, False, True]
+    assert tb._whisper_force_cpu is True
+    monkeypatch.setattr(tb, "_whisper_force_cpu", False)
+
+
+def _parakeet_that_fails(monkeypatch, errors):
+    monkeypatch.setenv("TRANSCRIBE_BACKEND", "parakeet")
+    monkeypatch.setattr(tb, "_gpu_only", False)
+    monkeypatch.setattr(tb, "_has_audio_stream", lambda p: True)
+    left, seen = list(errors), []
+    good = {"text": "hola", "language": "es", "segments": [
+        {"start": 0.0, "end": 1.0, "text": "hola",
+         "words": [{"word": "hola", "start": 0.0, "end": 1.0}]}]}
+
+    def parakeet(path):
+        seen.append("parakeet")
+        if left:
+            raise RuntimeError(left.pop(0))
+        return good
+    monkeypatch.setattr(tb, "_transcribe_with_parakeet", parakeet)
+    monkeypatch.setattr(tb, "_parakeet_fallback_reason", lambda t, duration_hint=None: None)
+    monkeypatch.setattr(tb, "_drop_parakeet", lambda: seen.append("drop"))
+    monkeypatch.setattr(tb, "_transcribe_with_whisper",
+                        lambda p: seen.append("whisper") or {"language": "es"})
+    return seen, good
+
+
+def test_parakeet_tries_the_card_again_once_there_is_room(monkeypatch):
+    seen, good = _parakeet_that_fails(monkeypatch, [ARENA])
+    _card(monkeypatch, [6000])
+    assert tb.transcribe_media("x.mp4") is good
+    assert seen == ["parakeet", "drop", "parakeet"]   # its arena dropped before the look
+
+
+def test_parakeet_is_tried_twice_at_most(monkeypatch):
+    seen, _ = _parakeet_that_fails(monkeypatch, [ARENA, ARENA])
+    _card(monkeypatch, [6000])
+    assert tb.transcribe_media("x.mp4") == {"language": "es"}
+    assert seen == ["parakeet", "drop", "parakeet", "drop", "whisper"]
+
+
+def test_another_parakeet_failure_goes_straight_to_whisper(monkeypatch):
+    seen, _ = _parakeet_that_fails(monkeypatch, ["bad wav header"])
+    monkeypatch.setattr(tb, "_card_free_mb", lambda: pytest.fail("it does not wait"))
+    assert tb.transcribe_media("x.mp4") == {"language": "es"}
+    assert seen == ["parakeet", "drop", "whisper"]
+
+
+# --- the spoken language is asked before Parakeet ------------------------------
+
+def _wav(tmp_path, seconds):
+    import wave
+    path = str(tmp_path / "a.wav")
+    with wave.open(path, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\x01\x00" * int(16000 * seconds))
+    return path
+
+
+def _probe(monkeypatch, answers):
+    """A probe model that gives one answer per window, in order."""
+    monkeypatch.setenv("ASR_LANGUAGE_PROBE", "1")
+    left, asked = list(answers), []
+
+    class _Model:
+        def detect_language(self, audio=None, vad_filter=False):
+            asked.append((len(audio), vad_filter))
+            answer = left.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer[0], answer[1], []
+    monkeypatch.setattr(tb, "_language_probe_model", lambda: _Model())
+    return asked
+
+
+def test_the_probe_listens_to_three_windows_of_a_long_source(monkeypatch, tmp_path):
+    asked = _probe(monkeypatch, [("id", 0.97), ("ms", 0.91), ("id", 0.99)])
+    assert tb.language_outside_parakeet(_wav(tmp_path, 100)) == ("id", 0.91)
+    assert asked == [(480000, True)] * 3                # 30 s each, speech only
+
+
+def test_a_short_source_is_one_window(monkeypatch, tmp_path):
+    asked = _probe(monkeypatch, [("hi", 0.95)])
+    assert tb.language_outside_parakeet(_wav(tmp_path, 12)) == ("hi", 0.95)
+    assert asked == [(192000, True)]
+
+
+@pytest.mark.parametrize("answers", [
+    [("id", 0.97), ("en", 0.55), ("id", 0.99)],         # one window is one of parakeet's
+    [("id", 0.97), ("id", 0.62), ("id", 0.99)],         # one window is not sure
+    [("id", 0.97), ValueError("no speech"), ValueError("no speech")],   # one answer only
+    [ValueError("no speech")] * 3,                      # music
+])
+def test_an_unsure_probe_leaves_parakeet_first(monkeypatch, tmp_path, answers):
+    _probe(monkeypatch, answers)
+    assert tb.language_outside_parakeet(_wav(tmp_path, 100)) is None
+
+
+def test_the_probe_is_off_unless_asked_for(monkeypatch, tmp_path):
+    monkeypatch.delenv("ASR_LANGUAGE_PROBE", raising=False)
+    monkeypatch.setattr(tb, "_language_probe_model", lambda: pytest.fail("no probe"))
+    assert tb.language_outside_parakeet(_wav(tmp_path, 100)) is None
+
+
+def test_a_probe_that_breaks_leaves_parakeet_first(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("ASR_LANGUAGE_PROBE", "1")
+
+    def broken():
+        raise OSError("model not found")
+    monkeypatch.setattr(tb, "_language_probe_model", broken)
+    assert tb.language_outside_parakeet(_wav(tmp_path, 100)) is None
+    assert "language probe skipped" in capsys.readouterr().out
+
+
+def test_a_source_parakeet_does_not_cover_never_loads_it(monkeypatch, tmp_path):
+    wav = _wav(tmp_path, 100)
+    _probe(monkeypatch, [("id", 0.97), ("id", 0.95), ("id", 0.99)])
+    monkeypatch.setenv("TRANSCRIBE_BACKEND", "parakeet")
+    monkeypatch.setattr(tb, "_has_audio_stream", lambda p: True)
+    monkeypatch.setattr(tb, "_extract_wav", lambda p: wav)
+    monkeypatch.setattr(tb, "_get_parakeet_model", lambda: pytest.fail("parakeet loaded"))
+    monkeypatch.setattr(tb, "_card_free_mb", lambda: pytest.fail("it does not wait"))
+    monkeypatch.setattr(tb, "_transcribe_with_whisper", lambda p: {"language": "id"})
+    assert tb.transcribe_media("x.mp4") == {"language": "id"}
+    import os
+    assert not os.path.exists(wav)                      # the wav is cleaned up all the same
+
+
+def test_a_source_parakeet_covers_goes_to_it_as_before(monkeypatch, tmp_path, fake_parakeet):
+    wav = _wav(tmp_path, 100)
+    _probe(monkeypatch, [("en", 0.99), ("en", 0.98), ("en", 0.99)])
+    monkeypatch.setattr(tb, "_extract_wav", lambda p: wav)
+    monkeypatch.setattr(tb, "_repair_script_drift", lambda t, w: 0)
+    transcript = tb._transcribe_with_parakeet("x.mp4")
+    assert transcript["segments"]

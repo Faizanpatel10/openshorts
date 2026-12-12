@@ -84,7 +84,7 @@ def _fake_reserve(paid_allowed):
     return _reserve
 
 
-async def _no_gate(url, force_low):
+async def _no_gate(url, force_low, probe=None):
     return None
 
 
@@ -198,6 +198,27 @@ class TestThumbnailBilling:
         with pytest.raises(HTTPException) as e:
             app_module._check_thumbnail_length(config.THUMBNAIL_MAX_SOURCE_MINUTES + 30)
         assert e.value.status_code == 413
+
+
+def test_too_big_thumbnail_upload_swept_mid_write_is_still_a_413(dirs, monkeypatch):
+    """The uploads sweep can delete the partial file while it is being
+    written; refusing the oversize upload must still answer 413, not 500."""
+    monkeypatch.setattr(app_module, "MAX_FILE_SIZE_MB", 1)
+    chunks = [b"x" * (1024 * 1024), b"x" * 10]
+
+    class _Upload:
+        filename = "My Video.mp4"
+
+        async def read(self, n):
+            if len(chunks) == 1:  # the sweep runs between two chunks
+                for name in os.listdir(dirs.up):
+                    os.remove(dirs.up / name)
+            return chunks.pop(0) if chunks else b""
+
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(app_module._save_thumbnail_upload(_Upload(), "sid"))
+    assert e.value.status_code == 413
+    assert os.listdir(dirs.up) == []
 
 
 @pytest.fixture()
@@ -344,6 +365,9 @@ def test_free_user_at_zero_minutes_needs_a_paid_session(titles, cloud_user, monk
         async def get_balance(uid):
             return {"remaining": 0, "plan": "free"}
     monkeypatch.setattr(app_module, "_metering", _M)
+    # On Cloud a session belongs to the user who opened it (an ownerless one
+    # is refused outright: test_ownerless_cloud_session_is_refused).
+    app_module.thumbnail_sessions["s1"]["user_id"] = cloud_user.id
     # A manual-title session never paid for anything.
     assert _titles({"session_id": "s1", "message": "more"}).status_code == 402
     # One that went through a metered analysis keeps working.
@@ -352,10 +376,18 @@ def test_free_user_at_zero_minutes_needs_a_paid_session(titles, cloud_user, monk
 
 
 def test_text_calls_are_capped_per_hour(titles, cloud_user, monkeypatch):
+    app_module.thumbnail_sessions["s1"]["user_id"] = cloud_user.id
     app_module.thumbnail_sessions["s1"]["metered"] = True
     monkeypatch.setattr(config, "THUMBNAIL_TEXT_CALLS_PER_HOUR", 3)
     codes = [_titles({"session_id": "s1", "message": "m"}).status_code for _ in range(4)]
     assert codes == [200, 200, 200, 429]
+
+
+def test_ownerless_cloud_session_is_refused(titles, cloud_user):
+    """B-07: on Cloud a session with no owner is nobody's, not everybody's."""
+    app_module.thumbnail_sessions["s1"]["metered"] = True
+    assert _titles({"session_id": "s1", "message": "m"}).status_code == 404
+    assert titles == []
 
 
 def test_describe_title_is_capped(monkeypatch):

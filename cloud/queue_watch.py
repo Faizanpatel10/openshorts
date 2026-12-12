@@ -608,6 +608,10 @@ async def _send_mode_alerts(events, m, now, lim) -> list:
 
 # --- The tick -----------------------------------------------------------------
 
+# The figures of the last measurement, for the daily digest's queue lines.
+latest_figures = []
+latest_figures_at = [0.0]
+
 async def tick(now=None):
     """Measure once and send whatever the state machine says. Returns the kind
     of message sent (or None), for tests and logs."""
@@ -661,32 +665,46 @@ async def tick(now=None):
     hold = now < _hold_until
 
     mode_sent = await _send_mode_alerts(mode_events, m, now, lim)
-    lock = _try_lock()
+    # The lock, the state file read and its rewrite are disk I/O on a shared
+    # volume: on a worker thread, not on the event loop (E-22).
+    lock = await asyncio.to_thread(_try_lock)
     if lock is None:
         # The other instance is ticking right now; the brake's alerts are out.
         return ",".join(mode_sent) or None
     try:
-        state = load_state()
+        state = await asyncio.to_thread(load_state)
         queue_state = {k: v for k, v in state.items() if k not in SUB_KEYS}
         kind, new_state = decide(queue_state, m, now, lim, hold)
+        # Paid videos late page at once (and so does their recovery); a free
+        # backlog, the output rate and the brake go to the daily digest.
+        urgent = {}
+        if kind in ("alert", "remind") and m["paid_late"]:
+            urgent[kind] = True
+            new_state = dict(new_state, paged=True)
+        elif kind == "recovered" and queue_state.get("paged"):
+            urgent[kind] = True
+        latest_figures[:] = _figures(m, lim)
+        latest_figures_at[0] = now
         asr_kind, asr_sub = asr_incident(state.get("asr"), snap, now, lim)
         rate_kind, rate_sub, samples, sampled_at = rate_incident(state, m, now, lim, hold)
         new_state = dict(new_state, asr=asr_sub, rate=rate_sub,
                          rate_samples=samples, rate_sampled_at=sampled_at)
         if new_state != state:
-            save_state(new_state)
+            await asyncio.to_thread(save_state, new_state)
         out = []
         if kind:
             out.append((kind, message(kind, new_state, m, now, lim)))
         if asr_kind:
             out.append(("asr-" + asr_kind, fault_message("asr", asr_kind, asr_sub, m, now, lim)))
+            # A deploy fault: its alert and its end page, the hourly reminder does not.
+            urgent["asr-" + asr_kind] = asr_kind != "remind"
         if rate_kind:
             out.append(("rate-" + rate_kind,
                         fault_message("rate", rate_kind, rate_sub, m, now, lim)))
         if out:
             from .alerts import send_admin_alert
             for name, (subject, body) in out:
-                await send_admin_alert(subject, body)
+                await send_admin_alert(subject, body, urgent=bool(urgent.get(name)))
             print(f"📣 Queue watch: {', '.join(n for n, _ in out)} ({m['queued']} queued, "
                   f"oldest paid {int(m['oldest_paid'])} s, oldest free "
                   f"{int(m['oldest_free'])} s, done/h {m.get('done_last_hour')})")

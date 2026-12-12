@@ -9,6 +9,7 @@ FFMPEG_ENCODER env values:
 Only the codec/quality args live here; surrounding args (-movflags, -pix_fmt,
 audio codecs, filters) stay at each call site.
 """
+import contextlib
 import os
 import subprocess
 from fractions import Fraction
@@ -31,24 +32,26 @@ _X264_ARGS = {
     INTERMEDIATE: ["-c:v", "libx264", "-preset", "fast", "-crf", "18"],
 }
 
-# NVENC -cq is not 1:1 with x264 CRF: benchmarked on the prod GPU (RTX 4000
-# Ada), cq ≈ crf + 7 lands in the same file-size ballpark, with vbr + AQ for
-# quality. Presets p1-p7: p5 ≈ "medium", p4 ≈ "fast". QUALITY ran p5 until
-# oct-2026, then p4, then p3: same hq tune and AQs, ~25% less engine time per
-# frame for files ~13% larger at an SSIM to the source within 0.001 of p4. On
-# a shared card the engine time matters more than the small gain.
+# NVENC -cq is not 1:1 with x264 CRF: cq ≈ crf + 6..7 lands in the same
+# file-size ballpark. Presets p1-p7: QUALITY ran p5, then p4, then p3 with
+# tune=hq + spatial/temporal AQ. Dropping tune=hq, AQ (whose CUDA lookahead
+# kernels contend with rendering kernels and stall NVENC), and implicit
+# quarter-res multipass in favor of p1 + multipass=disabled + cq=24 yields
+# ~1.7-1.9x higher multi-stream NVENC throughput with equal or higher SSIM
+# across 24/30/60fps sources and virtually identical file sizes.
 # -pix_fmt yuv420p is REQUIRED: with RGB input (the bgr24 rawvideo pipe from
 # OpenCV) nvenc otherwise emits H.264 in gbrp/GBR colorspace, which ffmpeg
 # reads fine but web players render as a magenta/green mess.
 _NVENC_ARGS = {
-    QUALITY: ["-c:v", "h264_nvenc", "-preset", "p3", "-tune", "hq",
-              "-rc", "vbr", "-cq", "25", "-b:v", "0",
-              "-spatial-aq", "1", "-temporal-aq", "1", "-pix_fmt", "yuv420p"],
-    QUALITY_FAST: ["-c:v", "h264_nvenc", "-preset", "p3", "-tune", "hq",
-                   "-rc", "vbr", "-cq", "25", "-b:v", "0", "-spatial-aq", "1",
+    QUALITY: ["-c:v", "h264_nvenc", "-preset", "p1", "-multipass", "disabled",
+              "-rc", "vbr", "-cq", "24", "-b:v", "0", "-pix_fmt", "yuv420p"],
+    QUALITY_FAST: ["-c:v", "h264_nvenc", "-preset", "p1",
+                   "-multipass", "disabled",
+                   "-rc", "vbr", "-cq", "24", "-b:v", "0",
                    "-pix_fmt", "yuv420p"],
-    DELIVERY: ["-c:v", "h264_nvenc", "-preset", "p3",
-               "-rc", "vbr", "-cq", "29", "-b:v", "0", "-spatial-aq", "1",
+    DELIVERY: ["-c:v", "h264_nvenc", "-preset", "p1",
+               "-multipass", "disabled",
+               "-rc", "vbr", "-cq", "28", "-b:v", "0",
                "-pix_fmt", "yuv420p"],
 }
 
@@ -143,10 +146,10 @@ def mark_ai_generated(path, detail=""):
         return False
 
 
-def audio_encode_args():
+def audio_encode_args(*, normalize=True):
     """AAC encode args for a delivered clip, with loudness normalisation."""
     args = ["-c:a", "aac"]
-    if os.environ.get("AUDIO_NORMALIZE", "1").strip() != "0":
+    if normalize and os.environ.get("AUDIO_NORMALIZE", "1").strip() != "0":
         args = ["-af", LOUDNORM_FILTER] + args
     return args
 
@@ -247,15 +250,6 @@ def nvenc_available():
     return _nvenc_ok
 
 
-def reset_encoder_cache():
-    """Test hook: forget the cached probe result."""
-    global _nvenc_ok, _nvenc_reprobe_at, _announced
-    with _probe_lock:
-        _nvenc_ok = None
-        _nvenc_reprobe_at = None
-        _announced = False
-
-
 def video_encode_args(tier=QUALITY):
     """Return the codec/quality args for one encode, honoring FFMPEG_ENCODER."""
     global _announced
@@ -277,9 +271,11 @@ def video_encode_args(tier=QUALITY):
 
     if use_nvenc and tier == INTERMEDIATE:
         return _intermediate_nvenc_args()
-    if use_nvenc:
-        return list(_NVENC_ARGS[tier])
-    return _x264_with_preset(_X264_ARGS[tier])
+    args = list(_NVENC_ARGS[tier]) if use_nvenc else _x264_with_preset(_X264_ARGS[tier])
+    if tier != INTERMEDIATE and os.environ.get("CLIP_EXPORT_DETAIL") == "1":
+        quality_flag, value = ("-cq", "23") if use_nvenc else ("-crf", "16")
+        args[args.index(quality_flag) + 1] = value
+    return args
 
 
 # libx264 presets a deployment may pick with X264_PRESET (same CRF, less CPU
@@ -310,6 +306,28 @@ def _intermediate_nvenc_args():
     cq = os.environ.get("CUT_NVENC_CQ", "19").strip() or "19"
     return ["-c:v", "h264_nvenc", "-preset", preset, "-rc", "vbr", "-cq", cq,
             "-b:v", "0", "-pix_fmt", "yuv420p"]
+
+
+def cut_gop():
+    """Keyframe spacing of the cut, in frames (``CUT_GOP``, 0 = the encoder's).
+
+    The layout checks read a few frames per scene from the cut by seeking, and
+    a seek decodes again from the keyframe before the frame asked. At the
+    encoders' default of 250 frames a 60 s 1080p cut's ~100 samples cost 155
+    CPU-s; one keyframe a second brings that to 55, for a file under 1% larger
+    on NVENC (benched 23-nov-2026). The cut is never delivered, so the spacing
+    of the clips that are stays the encoder's.
+    """
+    try:
+        n = int(os.environ.get("CUT_GOP", "30").strip() or 0)
+    except ValueError:
+        n = 30
+    return max(0, n)
+
+
+def cut_gop_args():
+    n = cut_gop()
+    return ["-g", str(n)] if n else []
 
 
 def finished_before_crash(result, outputs):
@@ -373,6 +391,7 @@ def escape_filter_value(value):
 # bytes of ftyp, or nothing at all. Anything a real cut produces is orders of
 # magnitude larger, so this only ever catches a failed encode.
 MIN_CUT_BYTES = 1024
+CUT_TIMEOUT_SECONDS = 1800
 
 # Retries of a failed cut, on the SAME encoder, and how long to wait before
 # each one. Deliberately not a fallback to libx264: the clip has to come out
@@ -470,6 +489,28 @@ def cut_rate_filter(input_video):
     return ["-vf", f"fps={target.numerator}/{target.denominator}"]
 
 
+def extract_audio_clip(input_video, audio_out_path, start, end):
+    """Extract and loudness-normalise only the audio of [start, end] into an
+    AAC file (.m4a). Zero video decode, runs in ~0.1-0.4s in parallel with GPU
+    video analysis so fused osrender can mux audio directly without cut_clip.
+    Returns audio_out_path if the clip has an audio track, else None."""
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-ss", str(start), "-to", str(end),
+        "-i", input_video,
+        "-vn", *audio_encode_args(),
+        audio_out_path,
+    ]
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                         text=True, errors="replace", timeout=300)
+    if res.returncode == 0 and os.path.isfile(audio_out_path) and os.path.getsize(audio_out_path) >= 256:
+        return audio_out_path
+    with contextlib.suppress(OSError):
+        if os.path.exists(audio_out_path):
+            os.remove(audio_out_path)
+    return None
+
+
 def cut_clip(input_video, clip_temp_path, start, end, clip_number):
     """Cut [start, end] out of the source into ``clip_temp_path``.
 
@@ -497,6 +538,7 @@ def cut_clip(input_video, clip_temp_path, start, end, clip_number):
         '-i', input_video,
         *rate,
         *encode_args,
+        *cut_gop_args(),
         *audio_encode_args(),
         clip_temp_path
     ]
@@ -510,11 +552,18 @@ def cut_clip(input_video, clip_temp_path, start, end, clip_number):
             del gpu_args[i:i + 2]
         gpu_command = ['ffmpeg', '-y', '-hwaccel', 'cuda', '-hwaccel_output_format', 'cuda',
                        '-ss', str(start), '-to', str(end), '-i', input_video,
-                       *rate, *gpu_args, *audio_encode_args(), clip_temp_path]
+                       *rate, *gpu_args, *cut_gop_args(), *audio_encode_args(),
+                       clip_temp_path]
 
     def _run_one(cmd):
-        result = subprocess.run(cmd, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.PIPE, text=True, errors="replace")
+        # Bounded like every other encode: a wedged NVDEC/NVENC session must
+        # end as a failed attempt (the CPU retry follows), never hang the job
+        # with its slot and reservation held.
+        try:
+            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    text=True, errors="replace", timeout=CUT_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            return False, f"timed out after {CUT_TIMEOUT_SECONDS}s"
         # ffmpeg has been seen exiting 0 having written nothing, so the file
         # itself is the verdict, not just the return code.
         size = os.path.getsize(clip_temp_path) if os.path.exists(clip_temp_path) else 0

@@ -17,8 +17,6 @@ Accounting model (all serialized by a per-user ``SELECT ... FOR UPDATE`` lock):
 Probing input duration (ffprobe / yt-dlp metadata) lives here too.
 """
 import asyncio
-import json
-import math
 import contextlib
 import os
 from urllib.parse import urlparse
@@ -27,10 +25,11 @@ import time
 import subprocess
 
 import yt_account
+import youtube_io
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal
 
-from sqlalchemy import select, update, func, and_
+from sqlalchemy import select, func, and_
 
 from . import config, database
 from .models import User, Subscription, CreditTopup, UsageLedger, FirstVideoGrant
@@ -77,18 +76,16 @@ def probe_file_minutes(path: str) -> float:
 # justify spending the per-GB proxy on the same URL; a private, removed or
 # members-only video fails the same on every IP, and a live stream has no
 # duration anywhere. Before this list every one of those went to the paid
-# proxy twice (both extractors), ~1.7 MB a time — the "1.76 MB, 2 requests"
-# rows that filled the DataImpulse panel on 31-aug-2026.
+# proxy twice (both extractors), a couple of MB each time for nothing.
 _IP_SPECIFIC_HINTS = (
     "sign in to confirm you", "not a bot", "http error 403", "http error 429",
     "http error 407", "http error 502", "http error 503", "proxyerror",
     "tunnel connection failed", "connection reset", "timed out", "timeout",
     "unable to download webpage", "unable to download api page",
     # "Video unavailable" looks like a content error but is NOT reliable on
-    # the static pool: on 1-sep-2026 five videos "unavailable" on all three
-    # Decodo IPs downloaded fine through the residential proxy (proxy_usage
-    # rows 19:33-07:07). YouTube serves a fake unavailable to IPs it dislikes
-    # — the same symptom as the 19-aug server-IP ban. A truly dead link costs
+    # the static pool: videos "unavailable" on every static IP downloaded fine
+    # through the residential proxy. YouTube serves a fake unavailable to IPs
+    # it dislikes — the same symptom as a server-IP ban. A truly dead link costs
     # ~3 MB to re-check; a real video wrongly refused costs the job.
     "video unavailable",
     "remote end closed", "connection refused", "network is unreachable",
@@ -102,8 +99,7 @@ _CONTENT_HINTS = (
     "account has been terminated", "video is age", "confirm your age", "age-restricted",
     # An uploader's country block: the residential pool exits from the same
     # blocked countries, so the paid probe failed with the identical error in
-    # 5 of the 6 cases between 3-sep and 5-sep-2026 (3.6 MB each, and the
-    # Telegram alert claimed the paid proxy "answered").
+    # nearly every case (and the alert claimed the paid proxy "answered").
     "available in your country", "in your country", "geo-restricted", "geoblock",
     "blocked it in your country",
 )
@@ -122,9 +118,8 @@ def static_failure_warrants_paid(err) -> bool:
 _paid_probe_events: list = []
 
 # URLs whose probe saw EVERY static IP answer the bot-check and the paid proxy
-# answer the video. Since 30-sep-2026 that verdict is per video and identical
-# on every one of our IPs (measured: 9 of 10 videos, 3 statics + the server's
-# own IP, twice each), so the download repeating the four anonymous attempts
+# answer the video. That verdict is per video and identical on every one of
+# our IPs, so the download repeating the four anonymous attempts
 # costs ~8 s and four more hits on IPs YouTube is already scoring, for the
 # same answer. app.py pops the verdict when it builds the job.
 _static_bot_verdicts: set = set()
@@ -158,9 +153,9 @@ def plan_probe_proxies(direct_first, statics, paid):
     pool, then the per-GB paid proxy. ``None`` means "no proxy" (direct).
 
     This probe used to read ``PROXY_URL`` only, which it kept doing after the
-    static pool landed (dfa3124, 19-aug-2026) because that commit never touched
-    this file. Every managed YouTube submission then paid the per-GB proxy for
-    ~0.2-1 MB of metadata while the download itself went out free over the
+    static pool landed because that change never touched this file. Every
+    managed YouTube submission then paid the per-GB proxy for its metadata
+    while the download itself went out free over the
     statics — and invisibly, since ``PROXY_BYTES`` (main.py) only counts the
     bytes of the winning *download* attempt.
     """
@@ -209,6 +204,8 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
         if known.get("max_height"):
             _probe_facts[url] = {"at": time.time(), "max_height": int(known["max_height"]),
                                  "duration": int(known["seconds"])}
+            if "audio_languages" in known:
+                _probe_facts[url]["audio_languages"] = known["audio_languages"]
         return known["seconds"] / 60.0
 
     bgutil_http = os.environ.get("BGUTIL_BASE_URL", "").strip()
@@ -222,8 +219,8 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
     # route drops the cookies, exactly like the download's 'fallback-static'
     # step (main.py): with the cookies attached YouTube answers UNPLAYABLE for
     # every client — web_embedded, tv_downgraded, web AND mweb — on a share of
-    # videos, and yt-dlp reports that as "Video unavailable" (measured in prod
-    # 9-sep-2026, all three statics, same video anonymous → 1080p 137+140).
+    # videos, and yt-dlp reports that as "Video unavailable" (the same video
+    # anonymous on the same static gets its full formats).
     # Without this step the probe read that as an IP problem and escalated to
     # the per-GB proxy, which carries the same cookies and fails identically,
     # while the download quietly recovered anonymously on the same static.
@@ -232,12 +229,8 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
     strategies = ([(hd_args, True)] if hd_args else []) + [
         (fallback_extractor_args(bgutil_http, bgutil_script), not hd_args)]
 
-    # Rotated per probe to spread load across the pool, like the download does.
     statics = [p.strip() for p in
                os.environ.get("STATIC_PROXY_URLS", "").split(",") if p.strip()]
-    if statics:
-        k = random.randrange(len(statics))
-        statics = statics[k:] + statics[:k]
     paid = os.environ.get("PROXY_URL", "").strip()
     if not allow_paid:
         paid = ""  # daily budget hit (cloud/proxy_ledger.budget_exceeded)
@@ -246,26 +239,29 @@ def probe_url_minutes(url: str, allow_paid: bool = True) -> float:
     # Rumble, product pages and drive links were all reaching it here.
     if not is_youtube_url(url):
         paid = ""
-    proxies = plan_probe_proxies(
-        os.environ.get("DIRECT_FIRST", "").strip() == "1",
-        statics,
-        paid,
-    )
     static_errors: dict = {}
 
     # Same cookies + PO token the download uses: an anonymous probe gets
-    # "Sign in to confirm you're not a bot" from the static IPs (4-sep-2026,
-    # all three, ~10 probes/day paying 1.8 MB each on the per-GB proxy)
-    # while the authenticated download sails through the same IPs.
+    # "Sign in to confirm you're not a bot" from the static IPs (each one then
+    # paid for on the per-GB proxy) while the authenticated download sails through the same IPs.
     # One of the configured accounts (yt_account.Session), as a private file.
     session = yt_account.Session()
     try:
+        # The account's own exit first (yt_account.home_exit), like the
+        # download: an account leaves through the same address every time.
+        # With no account, any of them, to spread the load.
+        if statics:
+            k = (yt_account.home_exit(session.account, len(statics)) if session.path
+                 else random.randrange(len(statics)))
+            statics = statics[k:] + statics[:k]
+        proxies = plan_probe_proxies(
+            os.environ.get("DIRECT_FIRST", "").strip() == "1", statics, paid)
         minutes = _probe_with_proxies(url, proxies, strategies, static_errors,
                                       paid, session.path)
     finally:
         session.close()
     facts = _probe_facts.get(url) or {}
-    source_cache.probe_put(url, minutes * 60.0, facts.get("max_height"))
+    source_cache.probe_put(url, minutes * 60.0, facts.get("max_height"), facts.get("audio_languages"))
     return minutes
 
 
@@ -289,12 +285,13 @@ _probe_pool = None
 
 def _probe_in_child(url, allow_paid):
     """Runs in a pool process: the probe and what it left in this module."""
-    from yt_clients import NotASingleVideo
-    out = {"minutes": None, "error": None, "single": False}
+    from yt_clients import LiveStreamOnAir, NotASingleVideo
+    out = {"minutes": None, "error": None, "single": False, "live": False}
     try:
         out["minutes"] = probe_url_minutes(url, allow_paid=allow_paid)
     except NotASingleVideo as e:
         out["error"], out["single"] = str(e), True
+        out["live"] = isinstance(e, LiveStreamOnAir)
     except Exception as e:
         out["error"] = f"{type(e).__name__}: {e}"[:500]
     out["facts"] = _probe_facts.get(url)
@@ -313,6 +310,9 @@ def _merge_child_probe(url, out):
         _static_bot_verdicts.add(url)
     _paid_probe_events.extend(out.get("events") or [])
     if out.get("error") is not None:
+        if out.get("live"):
+            from yt_clients import LiveStreamOnAir
+            raise LiveStreamOnAir(out["error"])
         if out.get("single"):
             from yt_clients import NotASingleVideo
             raise NotASingleVideo(out["error"])
@@ -361,6 +361,39 @@ _PROBE_FACTS_TTL = 600
 _probe_facts: dict = {}
 
 
+def _keep_extraction(url, info, proxy, authed, extractor_args):
+    """Leave what YouTube just answered for the download that follows this
+    probe (``source_cache.info_put``): it then asks nothing of the account.
+    Best effort, and never from the per-GB proxy: its exit address changes
+    between requests, and media links only work from the one that asked."""
+    try:
+        import source_cache
+        import yt_dlp
+        if not source_cache.info_enabled() or not is_youtube_url(url):
+            return
+        clean = yt_dlp.YoutubeDL.sanitize_info(info, remove_private_keys=True)
+        # The sanitizer drops every "__" key, and one of them is how yt-dlp
+        # knows a format has to be tested before it is picked (the HLS
+        # formats of a recent upload): without it the download would take
+        # such a format untested where a fresh extraction rejects it.
+        untested = {f.get("format_id") for f in (info.get("formats") or [])
+                    if isinstance(f, dict) and f.get("__needs_testing")}
+        for f in clean.get("formats") or []:
+            if f.get("format_id") in untested:
+                f["__needs_testing"] = True
+        # Most of the result's size, and nothing a download reads.
+        for key in ("automatic_captions", "subtitles", "thumbnails"):
+            clean.pop(key, None)
+        from highlight_signals import normalize_replay
+        replay = normalize_replay(clean.pop("heatmap", None))
+        if replay:
+            clean["heatmap"] = replay
+        source_cache.info_put(url, clean, proxy, authed, extractor_args)
+    except Exception as e:
+        # Only a cache: the download extracts again.
+        print(f"⚠️  Probe extraction not cached: {type(e).__name__}: {e}")
+
+
 def _remember_probe(url, info):
     try:
         heights = [f.get("height") or 0 for f in (info.get("formats") or [])
@@ -373,9 +406,10 @@ def _remember_probe(url, info):
         for k in [k for k, v in _probe_facts.items() if now - v["at"] > _PROBE_FACTS_TTL]:
             _probe_facts.pop(k, None)
         _probe_facts[url] = {"at": now, "max_height": int(height),
-                             "duration": int(info.get("duration") or 0)}
-    except Exception:
-        pass
+                             "duration": int(info.get("duration") or 0),
+                             "audio_languages": youtube_io.audio_languages(info)}
+    except Exception as e:
+        print(f"⚠️  Probe facts not remembered: {type(e).__name__}: {e}")
 
 
 def probe_facts(url):
@@ -384,8 +418,11 @@ def probe_facts(url):
     f = _probe_facts.get(url)
     if not f or time.time() - f["at"] > _PROBE_FACTS_TTL:
         return None
-    return {"max_height": f["max_height"], "duration": f["duration"],
-            "mode": "metering-probe", "cookies_invalid": False}
+    facts = {"max_height": f["max_height"], "duration": f["duration"],
+             "mode": "metering-probe", "cookies_invalid": False}
+    if "audio_languages" in f:
+        facts["audio_languages"] = f["audio_languages"]
+    return facts
 
 
 def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
@@ -415,7 +452,7 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
         # ends in "Sign in to confirm you're not a bot"; if the attempt with
         # the cookies had already said "confirm your age" / "Private video",
         # that is the verdict, and the bot-check must not turn it into an IP
-        # problem worth the paid proxy (17-sep-2026, 3QFAEqE9-Kk, twice).
+        # problem worth the paid proxy.
         route_errors = []
         if is_paid:
             # Only spend the per-GB proxy when a free route failed for a
@@ -431,8 +468,8 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
             # / bot-checked entry, a video the user never asked for; the probe
             # then escalated to the per-GB proxy, which walked the same list
             # and failed the same way, and the user got a 400 for a valid
-            # link. 26 of the 37 paid probes between 7 and 17-sep-2026 were
-            # exactly this (proxy_usage: `list=` and `results?search_query`).
+            # link. Most paid probes were exactly this (`list=` and
+            # `results?search_query` links).
             opts = {"skip_download": True, "quiet": True, "no_warnings": True,
                     "noplaylist": True,
                     "logger": _QuietLogger(), "extractor_args": extractor_args}
@@ -458,9 +495,15 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                         info = ydl.extract_info(url, download=False)
                 if authed:
                     session.ok()
+                from yt_clients import LiveStreamOnAir, live_not_ready
+                if live_not_ready(info):
+                    # Same answer on every route: stop here, bill nothing.
+                    raise LiveStreamOnAir()
                 duration = info.get("duration")
                 if duration:
                     _remember_probe(url, info)
+                    if not is_paid:
+                        _keep_extraction(url, info, proxy, authed, extractor_args)
                     if is_paid:
                         _paid_probe_events.append({
                             "url": url, "static_errors": dict(static_errors),
@@ -475,12 +518,17 @@ def _probe_with_proxies(url, proxies, strategies, static_errors, paid, ck_path):
                     # container header over HTTP instead.
                     break
             except Exception as e:
+                from yt_clients import LiveStreamOnAir
+                if isinstance(e, LiveStreamOnAir):
+                    raise
                 last_err = e
                 route_errors.append(str(e)[:300])
                 if authed and yt_account.is_rate_limit(str(e)):
                     session.limited()   # moves to another account if one is awake
                 elif authed and yt_account.is_age_gate(str(e)):
                     session.age_gated()  # an age-verified account may open it
+                elif authed and yt_account.is_drm(str(e)):
+                    session.drm_refused()  # an account served protected formats only
         else:
             if not is_paid:
                 static_errors[_route_name(proxy, proxies)] = (
@@ -649,6 +697,43 @@ def free_period_end(now: datetime | None = None) -> datetime:
     return datetime(now.year, now.month + 1, 1, tzinfo=timezone.utc)
 
 
+# A checkout whose first charge never went through: there was no paid plan.
+_NEVER_PAID = ("incomplete", "incomplete_expired")
+
+
+def plan_ended_at(row, now: datetime | None = None) -> datetime | None:
+    """When this subscription row stopped granting its plan, or None: it still
+    does, it is on hold, or it never did (a first charge that failed).
+
+    A canceled or unpaid row ended at the webhook that said so
+    (``last_event_at``), never later than the period it had paid for; a row
+    still marked live whose period is over (a webhook that never came) ended
+    with that period.
+    """
+    if row is None or row.status in _NEVER_PAID or row.status == config.ON_HOLD:
+        return None
+    period_end = row.current_period_end
+    if row.status in ("active", "trialing"):
+        return period_end if period_end and period_end <= (now or _now()) else None
+    ended = row.last_event_at or period_end
+    if ended and period_end and period_end < ended:
+        ended = period_end
+    return ended
+
+
+async def in_paid_grace(session, user_id, days: int, now: datetime | None = None) -> bool:
+    """True while a plan that ended is within ``days`` of its end.
+
+    The Terms keep a paid library "while your subscription is active" and
+    delete it "7 days after it ends". Without this the account read as a plain
+    free one the moment the plan ended, and the free sweep deleted every clip
+    older than a week on its next pass: hours after the end, not 7 days.
+    """
+    now = now or _now()
+    ended = plan_ended_at(await _subscription_row(session, user_id), now)
+    return bool(ended and ended + timedelta(days=days) > now)
+
+
 async def is_free_user(session, user_id) -> bool:
     """User currently on the free tier (no active/trialing sub).
 
@@ -738,11 +823,15 @@ async def record_first_video(ip_hash: str, job_id: str):
             session.add(FirstVideoGrant(ip_hash=ip_hash, job_id=job_id))
 
 
-async def _topups_fifo(session, user_id):
-    return list((await session.execute(
-        select(CreditTopup).where(CreditTopup.user_id == user_id)
-        .order_by(CreditTopup.created_at.asc())
-    )).scalars())
+async def _topups_fifo(session, user_id, *, with_spent=False):
+    """The user's top-ups, oldest first. Spent ones are left out unless asked
+    for: they count for nothing in the balance or the FIFO drain, and every
+    pack ever bought was loaded on each user load and reservation. Refunds
+    find their top-up by id, so they never need this list."""
+    query = select(CreditTopup).where(CreditTopup.user_id == user_id)
+    if not with_spent:
+        query = query.where(CreditTopup.minutes_total > CreditTopup.minutes_consumed)
+    return list((await session.execute(query.order_by(CreditTopup.created_at.asc()))).scalars())
 
 
 async def _balance(session, user_id, user=None):
@@ -801,10 +890,6 @@ async def get_balance(user_id) -> dict:
     async with database.session() as session:
         b = await _balance(session, user_id)
     return {k: v for k, v in b.items() if not k.startswith("_")}
-
-
-def has_topup_credit_sync(remaining: float) -> bool:
-    return remaining > 0
 
 
 # --------------------------------------------------------------------------- #
@@ -903,6 +988,46 @@ async def record_free_action(user_id, job_id: str, job_type: str):
     return str(row.id)
 
 
+async def claim_free_action(user_id, job_id, job_type: str, allowance):
+    """Count and record one free action atomically: ``(ledger_id, used)``.
+
+    ``free_actions_total`` then ``record_free_action`` is a check-then-act
+    that only a per-process lock protected, so two API processes (an engine
+    handover) could both pass the allowance (B-06). Here both happen in one
+    transaction under the user's row lock, the lock ``reserve_minutes``
+    takes: a second claim waits for the first to commit and counts its row.
+    ``used`` is the count before this claim; ``ledger_id`` is None (and
+    nothing is written) when ``used`` already reached ``allowance``."""
+    try:
+        allowance = int(allowance)
+    except (TypeError, ValueError, OverflowError):
+        raise ValueError(f"allowance must be a whole number, not {allowance!r}") from None
+    async with database.session() as session:
+        async with session.begin():
+            locked = (await session.execute(
+                select(User.id).where(User.id == user_id).with_for_update()
+            )).scalar_one_or_none()
+            if locked is None:
+                raise ValueError("Unknown user")
+            used = int((await session.execute(
+                select(func.count(UsageLedger.id)).where(and_(
+                    UsageLedger.user_id == user_id,
+                    UsageLedger.job_type == job_type,
+                    UsageLedger.minutes == 0,
+                ))
+            )).scalar_one() or 0)
+            if used >= allowance:
+                return None, used
+            row = UsageLedger(
+                user_id=user_id, job_id=str(job_id), job_type=job_type,
+                minutes=_D(0), minutes_from_plan=_D(0), minutes_from_topup=_D(0),
+                status="committed",
+            )
+            session.add(row)
+            await session.flush()
+            return str(row.id), used
+
+
 async def undo_free_action(ledger_id):
     """Give back a free action whose work failed (zero-minute rows only)."""
     if not ledger_id:
@@ -923,16 +1048,80 @@ async def commit_reservation(ledger_id: str):
                 row.status = "committed"
 
 
+async def reservation_minutes(ledger_id: str):
+    """Minutes held by a still-``reserved`` row, or None."""
+    async with database.session() as session:
+        row = await session.get(UsageLedger, ledger_id)
+        if not row or row.status != "reserved":
+            return None
+        return float(row.minutes)
+
+
+async def _locked_reservation(session, ledger_id):
+    """The still-``reserved`` ledger row, read under its owner's lock and its
+    own row lock, or None. Same lock order as the reserve (user, then row);
+    the status is re-read under the lock, so two releases (or a trim and a
+    release) of one reservation cannot both refund it (E-15)."""
+    row = await session.get(UsageLedger, ledger_id)
+    if not row or row.status != "reserved":
+        return None
+    await session.execute(
+        select(User.id).where(User.id == row.user_id).with_for_update()
+    )
+    row = await session.get(UsageLedger, row.id, with_for_update=True, populate_existing=True)
+    if not row or row.status != "reserved":
+        return None
+    return row
+
+
+async def trim_reservation(ledger_id: str, minutes) -> float:
+    """Lower a still-``reserved`` row to ``minutes`` and give the rest back.
+
+    For a job whose source turned out shorter than what was reserved for it
+    (a download that got less than the probe announced). Only ever lowers.
+    The bought minutes go back first, then the plan's. Returns the minutes
+    given back (0 when nothing changed).
+    """
+    try:
+        new = _D(minutes)
+    except ArithmeticError:   # decimal.InvalidOperation
+        new = _D("NaN")
+    if not new.is_finite():
+        print(f"⚠️  trim_reservation {ledger_id}: minutes {minutes!r} is not a number; nothing trimmed")
+        return 0.0
+    async with database.session() as session:
+        async with session.begin():
+            row = await _locked_reservation(session, ledger_id)
+            if row is None or new < 0 or new >= _D(row.minutes):
+                return 0.0
+            refund = _D(row.minutes) - new
+            from_topup = min(refund, _D(row.minutes_from_topup))
+            need = from_topup
+            allocations = [dict(a) for a in (row.topup_allocations or [])]
+            # Newest allocation first: the reverse of the FIFO reserve.
+            for alloc in reversed(allocations):
+                if need <= 0:
+                    break
+                give = min(_D(alloc["minutes"]), need)
+                t = await session.get(CreditTopup, alloc["topup_id"])
+                if t is not None:
+                    t.minutes_consumed = max(_D(0), _D(t.minutes_consumed) - give)
+                alloc["minutes"] = float(_D(alloc["minutes"]) - give)
+                need -= give
+            row.topup_allocations = [a for a in allocations if a["minutes"] > 0] or None
+            row.minutes_from_topup = _D(row.minutes_from_topup) - from_topup
+            row.minutes_from_plan = _D(row.minutes_from_plan) - (refund - from_topup)
+            row.minutes = new
+            return float(refund)
+
+
 async def release_reservation(ledger_id: str):
     """Release a reservation and refund its exact top-up allocation."""
     async with database.session() as session:
         async with session.begin():
-            row = await session.get(UsageLedger, ledger_id)
-            if not row or row.status != "reserved":
+            row = await _locked_reservation(session, ledger_id)
+            if row is None:
                 return
-            await session.execute(
-                select(User.id).where(User.id == row.user_id).with_for_update()
-            )
             for alloc in (row.topup_allocations or []):
                 t = await session.get(CreditTopup, alloc["topup_id"])
                 if t is not None:

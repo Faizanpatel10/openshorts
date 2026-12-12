@@ -7,7 +7,7 @@ dependencies in ``requirements-billing.txt``.
 Wiring is split in two because Starlette forbids adding middleware after the app
 has started:
   - ``setup_sync(app)``   -> runs at import time (middleware + routers)
-  - ``setup_async(app)``  -> runs in the lifespan (DB engine, sweeper, orphans)
+  - ``setup_async()``     -> runs after the database is ready (sweeper, orphans)
 
 Both are built up phase by phase; each phase appends its own wiring.
 """
@@ -25,6 +25,9 @@ def setup_sync(app):
     # Ship this process's log to private storage (off unless LOG_ARCHIVE_BUCKET).
     from . import log_archive
     log_archive.install()
+    # Media tokens, signatures and unsubscribe tokens ride in query strings:
+    # keep them out of the access log whether or not it is archived (E-04).
+    log_archive.install_access_scrubber()
 
     # SessionMiddleware backs the OAuth state handshake.
     from starlette.middleware.sessions import SessionMiddleware
@@ -32,7 +35,7 @@ def setup_sync(app):
 
     from . import (auth, oauth, billing, social_profiles, videos, api_keys,
                    account, mcp_oauth, marketing, autopilot, lifecycle, cancellation,  # noqa: F401
-                   onboarding, support_ops)
+                   onboarding, support_ops, agent_feedback)
     oauth.register()
     billing._init_stripe()
     app.include_router(auth.router)
@@ -42,6 +45,8 @@ def setup_sync(app):
     app.include_router(cancellation.router)
     # Sign-up survey: source, what they came to make, who they are.
     app.include_router(onboarding.router)
+    # Product feedback from users' AI agents (MCP send_feedback).
+    app.include_router(agent_feedback.router)
     app.include_router(social_profiles.router)
     app.include_router(videos.router)
     app.include_router(api_keys.router)
@@ -70,11 +75,11 @@ async def setup_front():
     await database.init_engine(create_schema=False)
 
 
-async def setup_async(app, keep_reservation_ids=None, live_reservation_ids=None,
+async def setup_async(keep_reservation_ids=None, live_reservation_ids=None,
                       sweep_active=None, booted_at=None):
-    """Async initialization done inside the FastAPI lifespan.
+    """Start cloud workers after database and job recovery complete.
 
-    DB engine, orphaned-reservation cleanup and the metering sweeper live here.
+    Orphaned-reservation cleanup and the metering sweeper live here.
     ``keep_reservation_ids`` belong to jobs being resumed after a restart and
     must not be refunded (see app._resume_interrupted_jobs).
     ``live_reservation_ids`` is a callable the sweeper asks, every pass, which
@@ -82,8 +87,7 @@ async def setup_async(app, keep_reservation_ids=None, live_reservation_ids=None,
     ``sweep_active`` is False while the instance drains. ``booted_at``: only
     reservations created before it can be orphans of this boot.
     """
-    from . import database, digest, metering, videos
-    await database.init_engine()
+    from . import digest, metering, videos
     await metering.release_orphaned_reservations(keep_ids=keep_reservation_ids,
                                                  created_before=booted_at)
     metering.start_sweeper(live_ids=live_reservation_ids, is_active=sweep_active)

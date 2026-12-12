@@ -4,7 +4,10 @@ Everything here fires on its own schedule and spends the user's minutes, so
 the pure rules are pinned down: which channel videos get picked, which clips
 get published and when, and how each /api/process answer is recorded.
 """
+import asyncio
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 from cloud import autopilot as ap
 
@@ -66,6 +69,92 @@ class TestRankClips:
     def test_zero(self):
         assert ap.rank_clips([{"predicted_score": 1}], 0) == []
 
+    def test_minimum_keeps_only_valid_scores_at_or_above_the_cutoff(self):
+        clips = [
+            {"predicted_score": 79}, {"predicted_score": "80"},
+            {"predicted_score": 92}, {}, {"predicted_score": "inf"},
+            {"predicted_score": 101}, {"predicted_score": False},
+        ]
+        assert ap.rank_clips(clips, 7, min_score=0) == [2, 1, 0]
+        assert ap.rank_clips(clips, 5, min_score=80) == [2, 1]
+        assert ap.rank_clips(clips, 1, min_score=80) == [2]
+        assert ap.rank_clips(clips, 5, min_score=100) == []
+
+
+def test_publish_minimum_is_saved_applied_and_clearable(monkeypatch, tmp_path):
+    from cloud import auth
+
+    user_id = "user"
+    prefs = ap.AutopilotSettings(
+        user_id=user_id, enabled=True, autopublish=True,
+        clips_to_publish=3, publish_platforms=["youtube"],
+    )
+    published = []
+    updated_runs = []
+
+    class FakeSession:
+        @asynccontextmanager
+        async def begin(self):
+            yield
+
+        async def get(self, model, key):
+            return prefs if model is ap.AutopilotSettings and key == user_id else None
+
+        async def execute(self, statement):
+            return SimpleNamespace(first=lambda: ("run", user_id, "Source title"))
+
+    @asynccontextmanager
+    async def session():
+        yield FakeSession()
+
+    async def current_user(request):
+        return SimpleNamespace(id=user_id)
+
+    async def profile_for(_user_id):
+        return "owner-profile"
+
+    async def publish(_run_id, _profile, items, _platforms, _prefs):
+        published.extend(clip["video_url"] for clip, _path in items)
+
+    async def update_run(_run_id, **values):
+        updated_runs.append(values)
+
+    monkeypatch.setattr(ap.database, "session", session)
+    monkeypatch.setattr(auth, "get_current_user_required", current_user)
+    monkeypatch.setattr(ap, "_profile_for", profile_for)
+    monkeypatch.setattr(ap, "_publish", publish)
+    monkeypatch.setattr(ap, "_update_run", update_run)
+    monkeypatch.setattr(ap, "_bg_tasks", set())
+
+    for name in ("low.mp4", "match.mp4", "unscored.mp4"):
+        (tmp_path / name).touch()
+    clips = [
+        {"video_url": "/videos/job/low.mp4", "predicted_score": 45},
+        {"video_url": "/videos/job/match.mp4", "predicted_score": 80},
+        {"video_url": "/videos/job/unscored.mp4"},
+    ]
+    job = {"status": "completed", "output_dir": str(tmp_path), "result": {"clips": clips}}
+
+    async def run():
+        saved = await ap.put_autopilot(ap.AutopilotUpdate(min_publish_score=80), None)
+        assert saved["settings"]["min_publish_score"] == 80
+        unchanged = await ap.put_autopilot(ap.AutopilotUpdate(publish_hour=15), None)
+        assert unchanged["settings"]["min_publish_score"] == 80
+        await ap.on_job_finished("job", job)
+        await asyncio.gather(*ap._bg_tasks)
+        assert published == ["/videos/job/match.mp4"]
+        assert job["result"]["clips"] == clips
+
+        await ap.put_autopilot(ap.AutopilotUpdate(min_publish_score=90), None)
+        await ap.on_job_finished("next-job", job)
+        assert not ap._bg_tasks
+        assert updated_runs == [{"reason": "publish_score_not_met"}]
+
+        cleared = await ap.put_autopilot(ap.AutopilotUpdate(min_publish_score=None), None)
+        assert cleared["settings"]["min_publish_score"] is None
+
+    asyncio.run(run())
+
 
 class TestScheduleSlots:
     def test_one_a_day_at_the_hour(self):
@@ -118,7 +207,7 @@ class TestOutcomeFromProcess:
 
 class TestSmallRules:
     def test_platforms_are_filtered_and_ordered(self):
-        assert ap.clean_platforms(["YouTube", "facebook", "tiktok", "x"]) == ["tiktok", "youtube", "facebook"]
+        assert ap.clean_platforms(["YouTube", "facebook", "tiktok", "snapchat"]) == ["tiktok", "youtube", "facebook"]
         assert ap.clean_platforms(None) == []
 
     def test_only_paid_plans_are_eligible(self):
@@ -136,6 +225,114 @@ class TestSmallRules:
         assert ap.parse_ts("2026-09-22T10:01:35Z") == datetime(2026, 9, 22, 10, 1, 35, tzinfo=timezone.utc)
         assert ap.parse_ts("nope") is None
         assert ap.parse_ts(None) is None
+
+
+class TestASkipSaysWhy:
+    """A channel that only has Shorts gets every video skipped. "Skipped" with
+    a three-word badge read as Autopilot doing nothing (most runs so far ended
+    this way), so the API carries a sentence and says it once for the channel."""
+
+    def test_every_reason_the_code_gives_has_a_sentence(self):
+        import inspect
+        import re
+        src = inspect.getsource(ap)
+        given = set(re.findall(r'"reason": "([a-z_]+)"', src))
+        given |= set(re.findall(r'reason="([a-z_]+)"', src))
+        # Not shown to anyone: retried on a later tick, or answered as an error.
+        given -= {"busy", "server_error", "already_picked", "no_job_id"}
+        assert "youtube_short" in given and "private_video" in given
+        assert given <= set(ap.REASON_MESSAGES), given - set(ap.REASON_MESSAGES)
+
+    def test_a_short_is_explained_not_just_named(self):
+        text = ap.reason_message("youtube_short")
+        assert "already a YouTube Short" in text and "longer videos" in text
+        assert ap.reason_message(None) is None
+        assert ap.reason_message("http_418") is None     # no sentence: the page falls back
+
+    def test_the_run_a_page_lists_carries_the_sentence(self):
+        from types import SimpleNamespace
+        run = SimpleNamespace(
+            id="r1", video_id="v1", video_url="u", video_title="t", thumbnail_url=None,
+            published_at=None, trigger="manual", status="skipped", reason="youtube_short",
+            job_id=None, clips_count=None, posted_count=None, created_at=None)
+        view = ap._run_view(run)
+        assert view["reason"] == "youtube_short"
+        assert view["message"] == ap.REASON_MESSAGES["youtube_short"]
+        run.status, run.reason = "completed", None
+        assert ap._run_view(run)["message"] is None
+
+    def test_a_channel_of_only_shorts_is_told_once(self):
+        from types import SimpleNamespace as R
+        short = R(status="skipped", reason="youtube_short")
+        assert ap.only_shorts([short, short])
+        assert not ap.only_shorts([])
+        assert not ap.only_shorts([short, R(status="completed", reason=None)])
+        assert not ap.only_shorts([short, R(status="skipped", reason="out_of_minutes")])
+
+    def test_clip_it_on_a_short_answers_with_the_reason_in_words(self, monkeypatch):
+        import asyncio
+        from types import SimpleNamespace
+        from cloud import auth
+
+        user = SimpleNamespace(id="u-1", email="a@example.com", plan="creator", entitled=True)
+        updates = []
+
+        async def _user(_request):
+            return user
+
+        async def _none(*_a, **_k):
+            return None
+
+        async def _zero(*_a, **_k):
+            return 0
+
+        async def _profile(_uid):
+            return "os_profile"
+
+        async def _videos(_profile, limit=12, accounts=None):
+            return [{"id": "sh0rt", "source": "youtube",
+                     "permalink": "https://www.youtube.com/watch?v=sh0rt"}]
+
+        async def _claim(_uid, _video, _trigger):
+            return "run-1"
+
+        async def _false(_vid):
+            return False
+
+        async def _true(_vid):
+            return True
+
+        async def _update(run_id, **values):
+            updates.append((run_id, values))
+
+        class _Session:
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *_exc):
+                return False
+
+            def begin(self):
+                return self
+
+            async def execute(self, *_a, **_k):
+                return None
+
+        monkeypatch.setattr(auth, "get_current_user_required", _user)
+        monkeypatch.setattr(ap, "_get_settings", _none)
+        monkeypatch.setattr(ap, "_count_recent", _zero)
+        monkeypatch.setattr(ap, "_profile_for", _profile)
+        monkeypatch.setattr(ap, "fetch_all_videos", _videos)
+        monkeypatch.setattr(ap, "_claim", _claim)
+        monkeypatch.setattr(ap, "is_youtube_private", _false)
+        monkeypatch.setattr(ap, "is_youtube_short", _true)
+        monkeypatch.setattr(ap, "_update_run", _update)
+        monkeypatch.setattr(ap.database, "session", lambda: _Session())
+
+        answer = asyncio.run(ap.run_now(ap.ManualRun(video_id="sh0rt"), request=None))
+        assert answer == {"status": "skipped", "reason": "youtube_short", "job_id": None,
+                          "message": ap.REASON_MESSAGES["youtube_short"]}
+        assert updates == [("run-1", {"status": "skipped", "reason": "youtube_short"})]
 
 
 def test_connect_return_targets_are_a_closed_list():

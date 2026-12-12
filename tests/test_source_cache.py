@@ -1,6 +1,7 @@
 """The download cache: a YouTube video downloaded whole is reused by the next
 jobs that ask for it instead of spending a YouTube account request again."""
 import os
+from pathlib import Path
 import threading
 import time
 
@@ -86,6 +87,23 @@ def test_a_job_replacing_its_source_leaves_the_cache_whole(tmp_path):
     assert os.path.getsize(got) == 1000
 
 
+def test_requested_audio_variants_isolate_media_and_transcripts(tmp_path):
+    _, default = _download(tmp_path)
+    _, portuguese = _download(tmp_path, name="pt", data=b"portuguese" * 100)
+    assert source_cache.store(URL, default, "Some Title")
+    assert source_cache.store(URL, portuguese, "Some Title Audio", audio_language="pt-br")
+    assert source_cache.store_transcript(URL, 60, TRANSCRIPT, default)
+    assert source_cache.fetch_transcript(URL, 60, audio_language="PT-BR") is None
+    dubbed_words = {**TRANSCRIPT, "language": "pt"}
+    assert source_cache.store_transcript(URL, 60, dubbed_words, portuguese, audio_language="pt-br")
+    assert source_cache.fetch_transcript(URL, 60, audio_language="pt-br") == dubbed_words
+    assert source_cache.fetch_transcript(URL, 60) == TRANSCRIPT
+    target = tmp_path / "render"
+    target.mkdir()
+    assert Path(source_cache.fetch(URL, str(target), audio_language="pt-br")[0]).read_bytes() == b"portuguese" * 100
+    assert Path(source_cache.fetch(URL, str(target))[0]).read_bytes() == b"x" * 1000
+
+
 def test_a_deleted_job_dir_keeps_the_cached_file(tmp_path):
     job, path = _download(tmp_path)
     source_cache.store(URL, path, "Some Title")
@@ -139,6 +157,24 @@ def test_least_recently_used_goes_first_past_the_cap(tmp_path, monkeypatch):
     assert left == ["aaaaaaaaaaa.mp4", "ccccccccccc.mp4"]
 
 
+def test_a_source_too_big_to_be_worth_its_room_is_not_kept(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOURCE_CACHE_MAX_ENTRY_GB", "0.000002")       # 2 kB
+    _, small = _download(tmp_path, "a", b"x" * 1000)
+    _, giant = _download(tmp_path, "b", b"x" * 5000)
+    other = "https://youtu.be/bbbbbbbbbbb"
+    assert source_cache.store(URL, small, "small")
+    assert not source_cache.store(other, giant, "giant")
+    assert source_cache.fetch(other, str(tmp_path / "c")) is None
+    assert source_cache.fetch(URL, str(tmp_path / "a")) is not None   # the small one stays
+    monkeypatch.setenv("SOURCE_CACHE_MAX_ENTRY_GB", "0")              # no limit
+    assert source_cache.store(other, giant, "giant")
+    # One kept under a larger limit goes at the next clean-up, the others stay.
+    monkeypatch.setenv("SOURCE_CACHE_MAX_ENTRY_GB", "0.000002")
+    source_cache.prune()
+    assert source_cache.fetch(other, str(tmp_path / "b")) is None
+    assert source_cache.fetch(URL, str(tmp_path / "a")) is not None
+
+
 def test_only_whole_free_downloads_are_kept():
     ok = {"winner": "HD-static1", "attempts": [
         {"label": "HD-static1", "ok": False, "paid": False},
@@ -183,14 +219,16 @@ def test_storing_a_new_download_drops_the_old_transcript(tmp_path):
     assert source_cache.fetch_transcript(URL, 600.0) is None
 
 
-def test_claim_makes_a_second_job_wait_for_the_first_download(tmp_path):
+def test_claim_makes_a_second_job_wait_for_the_first_download(tmp_path, monkeypatch):
+    real_sleep = time.sleep
+    monkeypatch.setattr(source_cache.time, "sleep", lambda _s: real_sleep(0.01))
     order = []
     started = threading.Event()
 
     def first():
         with source_cache.claim(URL):
             started.set()
-            time.sleep(0.5)
+            real_sleep(0.05)
             job, path = _download(tmp_path, name="first")
             source_cache.store(URL, path, "Some Title")
             order.append("stored")

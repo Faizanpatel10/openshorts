@@ -14,6 +14,19 @@ per user are free and each later one costs `MANAGED_ANALYSIS_MINUTES` again
 (`app._ai_edit_minutes`, in memory per UTC day). Thumbnail image generation,
 thumbnail transcription/analysis and SaaS-shorts analysis keep their fixed cost.
 
+The probe bills the length yt-dlp reports, so two guards keep a charge to what
+was really fetched:
+- A live stream still on air, upcoming or still being processed by YouTube
+  (`yt_clients.live_not_ready`: `is_live`, `is_upcoming`, `post_live`) is refused
+  at the probe with `LiveStreamOnAir` (400, no route retried, nothing reserved):
+  its reported duration is the time elapsed, but the download only gets the
+  last seconds at the live edge.
+- When a job completes, `app._trim_to_downloaded_source` reads the source on
+  disk (ffprobe); if it is more than `SOURCE_SHORTFALL_MINUTES` (1) shorter than
+  the reservation, `metering.trim_reservation` lowers the row to the source's
+  billable minutes before the commit (bought minutes back first, then the
+  plan's). It only ever lowers, and does nothing when no source is on disk.
+
 ## Cost line and picked stretch (`/api/process/estimate`, `SourceCost.jsx`)
 
 Under the source input the dashboard says what the video will cost before it
@@ -94,6 +107,8 @@ every refusal, API and MCP included. Refusals are counted in the queue alerts.
 - Every surface that opens the plan modal passes a `source` (`meter`, `menu`, `results_banner`, `partial_banner`, `partial_processing`, `first_video_banner`, `watermark`, `autopilot`, `queue`, `queue_full`, `thumbnails`, `clip_editor`, `autopilot_run`); it rides on `UpsellModalSeen`/`QuotaWallSeen` and on the checkout events, so each surface can be measured on its own.
 - A 402 outside the main clip flow calls `lib/api.openQuotaWall(err, source)`; the app shell listens for it and opens the quota wall instead of an error string.
 - The wall's "this video is N min long" copy only applies when the user still has at least a minute: the pre-probe 402 sends a floor of 1 for `minutes_required`, which is not a duration.
+- A subscriber who runs out of plan minutes gets the wall with the one-time packs as the main action (`packsFirst`): no plan cards (the checkout refuses a second plan), and the copy names the day the plan's minutes come back (`me.period_end`). `QuotaWallSeen` and the checkout events carry `account_plan`.
+- The sign-in modal leads with Google when it is enabled and names the stashed plan and its price (`LoginModalSeen`, `LoginMethodChosen`).
 - A plan picked while signed out is stashed (`lib/pendingPlan.js`, two-hour TTL). `#/pricing` opens the sign-in at once, AuthContext sends the new session back to `#/pricing`, and the section opens that checkout (`CheckoutStarted` with `resumed=1`).
 - `#/pricing?plan=<plan>[&interval=year]` opens that plan's checkout (through the sign-in when signed out) and drops the param afterwards.
 - Emails link to `#/pricing?src=email_<kind>`; checkouts from there are tagged `pricing_email_<kind>`. In nginx, `/pricing?<query>` redirects to the picker at `/#/pricing?<query>`; a bare `/pricing` goes to the homepage plan table (`/#pricing`).
@@ -134,6 +149,23 @@ with the account) and flips the local row, so the webhook sees no transition and
 the generic churn alert does not fire twice. The alert names the reason and
 rating, never the written text (see `alerts.user_ref`): read reviews in the
 table.
+
+The offer is worded in money and dates (each renewal's price with and without
+the discount, the day it starts, nothing charged or refunded today), and the
+confirm step says the library stops being permanent once the plan ends.
+
+**What happens to the library** (`cloud/videos.py` sweeps, every 6 h): it is
+kept `VIDEO_RETENTION_GRACE_DAYS` (7) after the plan ends, as the Terms
+(section 13), the privacy policy and the History tab say. An account that
+falls back to the free plan is skipped by `purge_free_expired` (and by the
+"deleted tomorrow" warning) while `metering.in_paid_grace` holds, then follows
+the free 7-days-per-clip expiry like any other; an account that cannot be free
+is emptied by `purge_expired` after the same grace. The end is
+`metering.plan_ended_at`: the webhook that cancelled it or marked it unpaid,
+never later than the paid period; a checkout that never charged
+(`incomplete*`) was never a plan and gets no grace. A change to this period
+changes the Terms, the privacy policy, `docs/compliance/retencion.md` and the
+copy of `HistoryTab.jsx` and `CancelPlanModal.jsx` with it.
 
 The last step leads with a retention offer (`RETENTION_COUPON_ID` env):
 `GET /api/billing/retention-offer` says whether this subscription gets it (live

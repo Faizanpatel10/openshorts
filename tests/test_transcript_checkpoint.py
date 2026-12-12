@@ -105,6 +105,9 @@ class TestPrepareOnly:
     @pytest.fixture
     def prep(self, tmp_path, monkeypatch):
         monkeypatch.setattr(main.cv2, "VideoCapture", _FakeCapture)
+        import transcribe_backends
+        # prepare_transcript pins the process to the GPU; undo it per test.
+        monkeypatch.setattr(transcribe_backends, "_gpu_only", False)
         calls = []
 
         def transcribe(path, slot_timeout=None):
@@ -113,10 +116,10 @@ class TestPrepareOnly:
             return TRANSCRIPT
         monkeypatch.setattr(main, "transcribe_video", transcribe)
         import source_cache
-        monkeypatch.setattr(source_cache, "fetch_transcript", lambda url, dur: None)
+        monkeypatch.setattr(source_cache, "fetch_transcript", lambda url, dur, **kwargs: None)
         stored = []
         monkeypatch.setattr(source_cache, "store_transcript",
-                            lambda *a: stored.append(a) or True)
+                            lambda *a, **kwargs: stored.append(a) or True)
         return calls, stored
 
     def test_transcribes_here_and_leaves_the_checkpoint(self, tmp_path, prep):
@@ -133,7 +136,7 @@ class TestPrepareOnly:
         assert not main.prepare_transcript(SRC, str(tmp_path), "https://youtu.be/x", "cache")
         assert calls == [] and _load(tmp_path) is None
         import source_cache
-        monkeypatch.setattr(source_cache, "fetch_transcript", lambda url, dur: TRANSCRIPT)
+        monkeypatch.setattr(source_cache, "fetch_transcript", lambda url, dur, **kwargs: TRANSCRIPT)
         assert main.prepare_transcript(SRC, str(tmp_path), "https://youtu.be/x", "cache")
         assert calls == [] and stored == [] and _load(tmp_path) == TRANSCRIPT
 
@@ -148,5 +151,15 @@ class TestPrepareOnly:
         def busy(path, slot_timeout=None):
             raise TimeoutError("no free transcription slot")
         monkeypatch.setattr(main, "transcribe_video", busy)
+        assert not main.prepare_transcript(SRC, str(tmp_path), "https://youtu.be/x", "1")
+        assert _load(tmp_path) is None
+
+    def test_it_transcribes_on_the_gpu_or_leaves_it(self, tmp_path, prep, monkeypatch):
+        import transcribe_backends as tb
+
+        def off_the_card(path, slot_timeout=None):
+            assert tb._gpu_only                  # pinned before transcribing
+            raise tb.GpuUnavailable("whisper GPU failed (CUDA out of memory)")
+        monkeypatch.setattr(main, "transcribe_video", off_the_card)
         assert not main.prepare_transcript(SRC, str(tmp_path), "https://youtu.be/x", "1")
         assert _load(tmp_path) is None

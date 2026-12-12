@@ -40,8 +40,25 @@ Guards that keep the card from filling:
   `ASR_HOST_SLOTS`, default 2): flock files `output/.asr-gpu-N.lock`, shared by
   every job process and by both containers of a deploy. A source of at least
   `ASR_LONG_SECONDS` (1800) never takes the last slot, so short ones never
-  wait behind long ones only. The slot guards the card, so whisper hands it
-  back as soon as it falls to the CPU (`release_host_slot`).
+  wait behind long ones only. Whisper keeps the slot when it falls to the
+  CPU: the process holds its CUDA context until it exits, and handing the
+  slot back let the next process in to hit the same OOM.
+- **A full card is waited for.** A transcription that gets "out of memory"
+  from the card drops its model, waits for room (`ASR_CARD_WAIT`, 120 s;
+  `WHISPER_CARD_MB`, `PARAKEET_CARD_MB`) and tries the card once more, Parakeet
+  and whisper alike; only then does whisper go to the CPU. Without the wait a
+  card filled for a few seconds by the other slots sent a whole long source
+  to CPU whisper, on several cores for as long as the video lasts. A
+  `require_gpu` process (prepare-only) never waits: its worker transcribes.
+- **The spoken language is asked first** (`ASR_LANGUAGE_PROBE=1`, off by
+  default; `transcribe_backends.language_outside_parakeet`). A small whisper
+  (`ASR_LANGUAGE_PROBE_MODEL`, `tiny`) listens to three 30 s windows on the
+  CPU, and a source every window places outside Parakeet's languages
+  (`ASR_LANGUAGE_PROBE_MIN`, 0.7) goes straight to whisper: no Parakeet pass
+  to throw away, and no noise that reads as English accepted as a transcript.
+  It only ever skips Parakeet; unsure or broken, the order is as before. It
+  costs a few CPU seconds on every source, so it is a trade of CPU for room
+  on the card and for the right words.
 - **Parakeet leaves the card before the whisper fallback**
   (`transcribe_backends._drop_parakeet`): its arena (~7 GB on a long video)
   made whisper hit CUDA OOM and the whole transcription ran on the CPU. A
@@ -91,6 +108,21 @@ Speed at equal quality:
 - **Cheap cut** (`ffmpeg_utils.INTERMEDIATE`): the cut is decoded again by the
   reframe at once, so on NVENC it uses p1 at a lower `-cq` (`CUT_NVENC_PRESET`,
   `CUT_NVENC_CQ`) instead of p4 + hq + AQ. libx264 keeps its old settings.
+- **Cheap samples** (`CUT_GOP`, default 30; `OPENCV_FFMPEG_THREADS`, default 4,
+  set by `main.py` before it imports cv2): the layout checks that are not on
+  `frame_sampler` yet read a few frames per scene from the cut with a seek +
+  read, and OpenCV decodes on the CPU from the keyframe before each one, on a
+  pool the size of the machine. At the encoders' 250-frame spacing that was the
+  largest share of a job's CPU on a host whose render is on the card: ~100
+  samples of a 60 s 1080p cut cost 155 CPU-s, 25 with a keyframe a second and
+  four threads (and less time on the clock), for a cut 1-7% larger. Only the
+  cut is spaced that way; `CUT_GOP=0` gives the encoder's own back. The same
+  samples in one forward pass on the card (`frame_sampler.read_at_path`) cost
+  4 CPU-s: a check moved there must ask for all its frames at once, not once
+  per scene, or every call decodes the clip from its first frame.
+- **One sampling of the source** (`layout_picker.sample_frames` keeps its last
+  answer): the layout choice and the burned-subtitle check ask for the same 12
+  frames of the same file.
 - **Thread cap** (`bin/ffmpeg`, first on the image's `PATH`): every ffmpeg gets
   `-threads FFMPEG_THREADS` per input and the same for its filter graphs.
   Uncapped, each one sized its pools to the whole machine, so a few jobs kept
@@ -113,7 +145,9 @@ Speed at equal quality:
   same hq tune and AQs. p3 against p4 on real clips: ~25% less engine time,
   files ~13% larger, SSIM to the source within 0.001; p2 bought little more
   speed for ~21% larger files and p1 is no faster than p2.
-- **`CLIP_WORKERS=6`** by default.
+- **`CLIP_WORKERS=6`** by default with NVENC; without it `cpus // 3` (1 to 6,
+  `main.default_clip_workers`): each libx264 encode already uses several
+  cores, and six on an eight-core host were no faster than three.
 - **Decode on the card, keep the CPU's pixels** (`gpu_decode`): the scene
   pass, the sampled frames of the classifiers (`frame_sampler.read_at_path`),
   the trajectory, every reframe segment and the hook/caption/watermark burns
@@ -144,7 +178,18 @@ Speed at equal quality:
   asked for, off the event loop; `/api/hook` strips past it without encoding.
   Same filter and encoder as before, so the file is the same. No recipe or a
   failed encode: the walk-back stops as it always did. `HOOK_LAZY=0` encodes
-  it in the pass again.
+  it in the pass again. Remote workers that send recipes skip it too
+  (`remote_worker.adopt_recipe`, see remote-worker.md).
+- **Burn on the card** (`gpu_burn.py` + `osrender burn`): the hook + captions
+  (+ `wm_`) pass decodes on NVDEC, repeats `overlay`'s and `ass`'s 8-bit blend
+  arithmetic in CUDA (same libass, set up as vf_subtitles does; the static
+  images converted to yuva420p by ffmpeg itself) and encodes every output
+  from device memory with the same NVENC settings, the audio copied. Its
+  pictures are the ffmpeg pass's byte for byte
+  (`tests/test_gpu_burn_equivalence.py`). Only for an `ass=filename=..:
+  fontsdir=..` caption filter and `main.watermark_filter`'s mark; anything else
+  or any failure burns with ffmpeg. `GPU_BURN=0` turns it off. Also used by
+  `subtitles.burn_subtitles` and `hooks.materialize`.
 - **Sparse trajectory** (`reframe_v2._sparse_trajectory`, `SPARSE_TRAJECTORY`):
   the detectors look at one frame in `DETECT_STRIDE` plus scene starts, and only
   in TRACK scenes, so only those are scaled and piped (ffmpeg `select`). It
@@ -189,6 +234,27 @@ Ukrainian/Russian ("Тудей Марк із гана такі сторі") whil
 `en` and the whisper fallback never fires. Segments whose script cannot belong to the file's language are
 re-transcribed with whisper forced to that language; any failure keeps the
 parakeet text.
+
+## Cancelling, timeouts and resumes
+
+- `POST /api/jobs/{job_id}/cancel` (owner only): a queued job is marked
+  cancelled and delivered (reservation released) without running; a running
+  local job is killed by the run loop and ends `cancelled`. A remote worker's
+  job answers 409. A cancelled or timed-out job is never auto-retried, and a
+  job whose process exited with a real code, timed out or was cancelled is a
+  failure, never taken for a shutdown.
+- A resume manifest's command is resumed only if it is one this server writes
+  (`_resumable_command`: this interpreter or a bare `python`, `main.py`, known
+  options, inputs inside the output/upload directories, `-o` the job's own
+  directory, `-u` http(s)); any other is renamed `.resume.json.refused` and
+  logged.
+- Self-host: a job submitted with a browser Gemini key keeps that key, for its
+  resume only, in `<state>/resume-keys/<job_id>` (0600, never in the manifest),
+  deleted with the manifest; stale ones are swept at start.
+- Delivery (settle, archive, webhook) retries a failed settle at 0/2/10 s; if
+  it still fails the manifest is kept and delivery is tried again every
+  `DELIVERY_RETRY_SECONDS` (300) up to `DELIVERY_RETRY_LIMIT` (12), then an
+  urgent admin alert. These retries are not part of the drain.
 
 ## Failures the user should never see (`app.run_job_wrapper`)
 
@@ -241,6 +307,21 @@ parakeet text.
   manifest's priority. At startup the worker starts only after that lookup,
   so the first job it takes is already ranked by the current plan.
 
+## Admin alerts and the daily digest (`cloud/alerts.py`, `cloud/digest.py`)
+
+`alerts.send_admin_alert(subject, body, urgent=...)` and `alerts.notify(text,
+urgent=...)` are the only ways to the admin chat. Only `urgent=True` goes out at
+once (Telegram, plus `ADMIN_EMAIL` with SMTP): a dead or per-GB download route
+and its recovery, expired YouTube cookies, the paid proxy's daily budget hit,
+a job failure rate that is not the users' own videos (at most every 3 h), paid
+videos waiting late and their recovery, transcription on the CPU. Everything
+else (payments, plans, cancellations, account deletions, free backlog, brake,
+output rate, paid proxy use) is held: one JSON line in
+`output/.alerts_held.jsonl` (flock), counted by kind in the next daily digest
+with the day's figures and the queue's last measurement. The digest goes out
+at `DIGEST_HOUR_UTC` (7) from the active instance only. `TELEGRAM_ALERTS=all`
+sends every alert on its own again.
+
 ## Queue watch (`cloud/queue_watch.py`, Cloud only)
 
 A saturated queue fails nothing, it only starts jobs hours late, so the
@@ -249,7 +330,8 @@ API measures its queue (`app._queue_watch_snapshot`: waiting jobs paid/free,
 oldest wait of each, running vs `MAX_CONCURRENT_JOBS`, jobs finished in the last
 hour, the `queue_estimate` wait for a new job) and alerts through
 `alerts.send_admin_alert` (the admin Telegram chat, plus `ADMIN_EMAIL` with SMTP)
-when:
+when (only paid jobs waiting late page at once, the rest goes to the daily
+digest):
 
 - a paid job waits more than `QUEUE_ALERT_PAID_WAIT_MINUTES` (10), or
 - the oldest free job waits more than `QUEUE_ALERT_FREE_WAIT_MINUTES` (30), or
@@ -554,3 +636,20 @@ Skipping the source's non-reference frames while decoding (`-skip_frame
 noref`) was measured and rejected: it saves part of the first read, but the
 frames it keeps are unevenly spaced and a quarter of the 30 fps output came
 out as repeats (visible judder).
+
+## Self-hosted resource guards
+
+- **Process group.** Every `main.py` job starts in its own session
+  (`start_new_session`), and a stop, a timeout (`LOCAL_MAX_SECONDS`) or a
+  cancelled run kills the whole group (`app._kill_job_group`), so ffmpeg,
+  renderers and range downloads never outlive their job. The remote worker
+  does the same before removing its job directory.
+- **Free disk.** Without billing, `/api/process` answers 507 while the
+  projects disk has less than `MIN_FREE_DISK_GB` (default 5, `0` turns it
+  off) free: projects are kept until deleted, so no sweep frees space.
+- **Logs.** A finished job keeps its last 1,500 log lines in memory
+  (`app._compact_finished_log`).
+- **Editor pool.** Editor renders, recuts, reframes, burns, dubbing, zips and
+  Thumbnail Studio downloads run on their own thread pool
+  (`EDITOR_RENDER_WORKERS`, default half the cores, at least 2), never the
+  event loop's default pool that short request tasks wait on.

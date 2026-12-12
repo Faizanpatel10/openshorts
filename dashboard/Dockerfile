@@ -5,7 +5,7 @@
 # by default. Local docker-compose targets the `dev` stage explicitly.
 
 # ---- deps + dev server (local) ----
-FROM node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e AS dev
+FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS dev
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -14,7 +14,7 @@ EXPOSE 5173
 CMD ["npm", "run", "dev", "--", "--host"]
 
 # ---- production build ----
-FROM node:18-alpine@sha256:8d6421d663b4c28fd3ebc498332f249011d118945588d0a35cb9bc4b8ca09d9e AS build
+FROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
@@ -35,5 +35,11 @@ RUN npm run build
 FROM nginx:alpine@sha256:713fc2ebfd92e8217db451477182ee91944b123d2b1ee9fd5a8c6e91ca6c3a11 AS prod
 COPY --from=build /app/dist /usr/share/nginx/html
 COPY nginx.conf /etc/nginx/conf.d/default.conf
+# IndexNow: tell Bing and the other IndexNow engines which pages changed, once
+# per container start (= once per deploy). nginx:alpine runs
+# /docker-entrypoint.d/*.sh before starting (the pinned image ships curl);
+# INDEXNOW=off disables it.
+COPY docker/indexnow.sh /docker-entrypoint.d/90-indexnow.sh
+RUN chmod +x /docker-entrypoint.d/90-indexnow.sh
 EXPOSE 80
 CMD ["nginx", "-g", "daemon off;"]

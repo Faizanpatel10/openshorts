@@ -7,6 +7,7 @@ import { apiJson, openQuotaWall, QuotaError } from '../lib/api';
 import { PLATFORM_VALUES, platformLabel } from '../lib/socialPlatforms';
 import { track } from '../lib/analytics';
 import { connectNotice } from '../lib/connectReturn';
+import PinterestBoardSelect from './PinterestBoardSelect';
 
 // Autopilot: every new video on the user's connected YouTube channel is turned
 // into shorts automatically, and optionally the best ones are scheduled on
@@ -16,6 +17,7 @@ import { connectNotice } from '../lib/connectReturn';
 
 const PLATFORM_LABELS = Object.fromEntries(
   PLATFORM_VALUES.map((v) => [v, v === 'youtube' ? 'YouTube Shorts' : platformLabel(v)]));
+const PUBLISH_SCORE_CHOICES = Array.from({ length: 21 }, (_, index) => index * 5);
 
 const ERROR_TEXT = {
   plan_required: 'Autopilot is paused: it needs an active Starter, Creator or Pro plan.',
@@ -36,6 +38,8 @@ const REASON_TEXT = {
   timeout: 'did not finish',
   processing_failed: 'processing failed',
   publish_partial: 'some clips could not be scheduled',
+  publish_score_not_met: 'below your publishing score',
+  pinterest_board_unavailable: 'choose an available Pinterest board',
   url_ingest_disabled: 'links are disabled on this server',
   still_live: 'still live: clipped once the broadcast ends',
 };
@@ -58,7 +62,7 @@ const browserTimezone = () => {
 
 function Switch({ checked, onChange, disabled, label }) {
   return (
-    <span className="relative inline-flex items-center shrink-0">
+    <label className="relative inline-flex items-center shrink-0 cursor-pointer">
       <input
         type="checkbox"
         role="switch"
@@ -69,7 +73,7 @@ function Switch({ checked, onChange, disabled, label }) {
         className="sr-only peer"
       />
       <span className="w-11 h-6 rounded-full bg-paper3 border border-rule2 peer-checked:bg-brass peer-disabled:opacity-40 transition-colors after:content-[''] after:absolute after:left-1 after:top-1 after:w-4 after:h-4 after:rounded-full after:bg-ink after:transition-transform peer-checked:after:translate-x-5" />
-    </span>
+    </label>
   );
 }
 
@@ -81,14 +85,17 @@ function StatusBadge({ run }) {
       <span className="badge-ok inline-flex items-center gap-1">
         <CheckCircle2 size={11} /> {run.clips_count || 0} clips
         {run.posted_count ? ` · ${run.posted_count} scheduled` : ''}
+        {run.reason === 'publish_score_not_met' ? ' · none met the minimum score' : ''}
+        {run.reason === 'pinterest_board_unavailable' ? ' · Pinterest board unavailable' : ''}
       </span>
     );
   }
   if (status === 'processing' || status === 'queued') {
     return <span className="badge-brass inline-flex items-center gap-1"><Loader2 size={11} className="animate-spin" /> clipping</span>;
   }
-  if (status === 'skipped') return <span className="badge-warn">{REASON_TEXT[run.reason] || 'skipped'}</span>;
-  return <span className="badge-danger">{REASON_TEXT[run.reason] || 'failed'}</span>;
+  // The badge is three words; the sentence the API sends rides as its tooltip.
+  if (status === 'skipped') return <span className="badge-warn" title={run.message || undefined}>{REASON_TEXT[run.reason] || 'skipped'}</span>;
+  return <span className="badge-danger" title={run.message || undefined}>{REASON_TEXT[run.reason] || 'failed'}</span>;
 }
 
 export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }) {
@@ -144,7 +151,7 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
   const busy = (data?.runs || []).some((r) => r.status === 'processing' || r.status === 'queued');
   useEffect(() => {
     clearInterval(pollRef.current);
-    if (busy) pollRef.current = setInterval(load, 20000);
+    if (busy) pollRef.current = setInterval(() => { if (!document.hidden) load(); }, 20000);
     return () => clearInterval(pollRef.current);
   }, [busy, load]);
 
@@ -203,7 +210,9 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
       });
       track('AutopilotManualRun', { props: { status: r.status } });
       if (r.status === 'processing') setListNotice(`Clipping “${video.title || 'your video'}”. We will email you when the clips are ready.`);
-      else setListNotice(`Not clipped: ${REASON_TEXT[r.reason] || r.reason || r.status}.`);
+      // The API says why in a sentence (a Short has nothing to cut, a private
+      // video needs unlisting); the short label is for an older API.
+      else setListNotice(r.message ? `Not clipped. ${r.message}` : `Not clipped: ${REASON_TEXT[r.reason] || r.reason || r.status}.`);
     } catch (e) {
       if (e?.name === 'QuotaError') {
         setListNotice('You are out of minutes for this period.');
@@ -228,6 +237,10 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
   }
 
   const s = data?.settings || {};
+  const minPublishScore = s.min_publish_score ?? '';
+  const publishScoreChoices = minPublishScore !== '' && !PUBLISH_SCORE_CHOICES.includes(minPublishScore)
+    ? [...PUBLISH_SCORE_CHOICES, minPublishScore].sort((a, b) => a - b)
+    : PUBLISH_SCORE_CHOICES;
   const yt = data?.youtube;
   const tw = data?.twitch;
   const twitchAvailable = !!data?.twitch_available;
@@ -332,7 +345,8 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
             <p className="text-ink">{s.enabled ? 'on: new videos are clipped automatically' : 'off'}</p>
             <p className="text-muted text-sm mt-1">
               Only videos you publish from now on. Up to {limits.daily_auto || 1} video a day, the first
-              {' '}{s.max_minutes || 30} minutes of each. Shorts are skipped.
+              {' '}{s.max_minutes || 30} minutes of each. Shorts are skipped: Autopilot clips your
+              regular, longer videos.
             </p>
             {s.enabled && s.last_checked_at && (
               <p className="readout mt-2 flex items-center gap-1"><Clock size={11} /> last check {fmtDate(s.last_checked_at)} · every hour</p>
@@ -372,7 +386,7 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
             <p className="eyebrow mb-1">03 · AUTOPUBLISH</p>
             <p className="text-ink">{s.autopublish ? 'the best clips are scheduled for you' : 'off: you review and post the clips yourself'}</p>
             <p className="text-muted text-sm mt-1">
-              Picks the {s.clips_to_publish || 3} highest-scoring clips of each video and schedules
+              Picks up to {s.clips_to_publish || 3} of the highest-scoring clips per video and schedules
               them one a day at {String(s.publish_hour ?? 17).padStart(2, '0')}:00 ({s.timezone || browserTimezone()}).
             </p>
           </div>
@@ -392,11 +406,11 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
                 {limits.platforms.map((p) => {
                   const connected = !!accounts[p];
                   const on = (s.publish_platforms || []).includes(p);
-                  return connected ? (
+                  return connected || (p === 'pinterest' && on) ? (
                     <button
                       key={p}
                       onClick={() => togglePlatform(p)}
-                      disabled={saving}
+                      disabled={saving || (p === 'pinterest' && !on && !s.pinterest_board_id)}
                       aria-pressed={on}
                       className={`px-4 py-2 rounded-full text-sm lowercase border transition-colors ${on ? 'border-brass bg-brass/10 text-ink' : 'border-rule2 text-muted hover:text-ink2'}`}
                     >
@@ -415,8 +429,20 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
               {(s.publish_platforms || []).includes('tiktok') && (
                 <p className="text-muted text-xs mt-3">TikTok clips arrive as drafts in your TikTok inbox: open the app to post them.</p>
               )}
+              {accounts.pinterest && (
+                <div className="mt-4 max-w-sm">
+                  <PinterestBoardSelect isManaged disabled={saving} value={s.pinterest_board_id}
+                    onChange={(board) => save(board ? { pinterest_board_id: board } : {
+                      pinterest_board_id: null,
+                      publish_platforms: (s.publish_platforms || []).filter((p) => p !== 'pinterest'),
+                    })} />
+                  {!s.pinterest_board_id && (
+                    <p className="mt-2 text-xs text-muted">Choose a board to enable Pinterest autopublishing.</p>
+                  )}
+                </div>
+              )}
             </div>
-            <div className="grid sm:grid-cols-2 gap-4 mt-5">
+            <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-4 mt-5">
               <label className="block">
                 <span className="eyebrow block mb-2">clips per video</span>
                 <select
@@ -429,6 +455,21 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
                     <option key={n} value={n}>{n} {n === 1 ? 'clip' : 'clips'} (one a day)</option>
                   ))}
                 </select>
+              </label>
+              <label className="block">
+                <span className="eyebrow block mb-2">minimum clip score</span>
+                <select
+                  className="input-field"
+                  value={minPublishScore}
+                  disabled={saving}
+                  onChange={(e) => save({ min_publish_score: e.target.value === '' ? null : Number(e.target.value) })}
+                >
+                  <option value="">any score</option>
+                  {publishScoreChoices.map((score) => <option key={score} value={score}>{score} / 100</option>)}
+                </select>
+                <span className="block mt-2 text-xs text-muted">
+                  Set a minimum to keep lower-scoring and unscored clips for manual review.
+                </span>
               </label>
               <label className="block">
                 <span className="eyebrow block mb-2">time of day</span>
@@ -448,6 +489,22 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
         )}
       </div>
 
+      {!!s.autopublish && (
+        <label className="block card p-4 text-sm text-ink2">
+          <span className="eyebrow block mb-2">Source credit URL</span>
+          <input key={s.source_credit_url || 'none'} type="url" defaultValue={s.source_credit_url || ''}
+            placeholder="https://…" className="input-field" disabled={saving}
+            onBlur={(event) => {
+              const value = event.target.value.trim() || null;
+              if (value !== (s.source_credit_url || null)) save({ source_credit_url: value });
+            }} />
+          <span className="block mt-2 text-xs text-muted">Include this link in descriptions of future automatic posts.</span>
+          {(s.publish_platforms || []).includes('x') && (
+            <span className="block mt-2 text-xs text-muted">Source links on X require Upload-Post's X Links add-on.</span>
+          )}
+        </label>
+      )}
+
       {/* 4 · channel videos */}
       {(yt || tw) && (
         <div className="card p-6 mb-6">
@@ -458,6 +515,13 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
             </div>
             <button onClick={load} className="btn-quiet text-xs" aria-label="refresh"><RefreshCw size={13} /> refresh</button>
           </div>
+          {/* A channel whose every tried video was a Short: said once, in
+              words, or the list reads as a row of buttons that do nothing. */}
+          {data?.notice && (
+            <p className="text-warn text-sm mb-4 flex items-start gap-2">
+              <AlertTriangle size={14} className="shrink-0 mt-0.5" /> <span>{data.notice}</span>
+            </p>
+          )}
           {listNotice && (
             <div className="mb-4 rounded-card border border-brass/40 bg-brass/5 px-4 py-3 text-sm text-ink2" role="status">{listNotice}</div>
           )}
@@ -518,6 +582,11 @@ export default function AutopilotTab({ onOpenProject, onUpgrade, justConnected }
                     : r.status === 'skipped' ? <Play size={15} className="text-muted shrink-0" />
                       : <AlertTriangle size={15} className="text-danger shrink-0" />}
                 <span className="text-ink2 truncate flex-1">{r.video_title || r.video_id}</span>
+                {(r.status === 'skipped' || r.status === 'failed') && (
+                  <span className="readout shrink-0" title={r.message || undefined}>
+                    {REASON_TEXT[r.reason] || (r.status === 'skipped' ? 'skipped' : 'failed')}
+                  </span>
+                )}
                 {r.posted_count ? <span className="readout hidden sm:inline-flex items-center gap-1"><Send size={11} /> {r.posted_count} scheduled</span> : null}
                 <span className="readout shrink-0">{r.trigger === 'manual' ? 'manual' : 'auto'} · {fmtDate(r.created_at)}</span>
               </div>

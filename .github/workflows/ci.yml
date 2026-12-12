@@ -5,6 +5,14 @@ on:
     branches: [main]
   pull_request:
 
+# The tests only read the repository.
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   backend-tests:
     runs-on: ubuntu-latest
@@ -12,15 +20,16 @@ jobs:
     # jsonb, row locks): tests/test_support_ops.py. They skip without it.
     services:
       postgres:
-        image: postgres:17-alpine
+        # The cloud compose runs Postgres 16: the tests run on the same major.
+        image: postgres:16-alpine
         env:
           POSTGRES_PASSWORD: test
           POSTGRES_DB: openshorts_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U postgres" --health-interval 5s
-          --health-timeout 5s --health-retries 10
+          --health-cmd "pg_isready -U postgres" --health-interval 2s
+          --health-timeout 5s --health-retries 15
     env:
       TEST_DATABASE_URL: postgresql+asyncpg://postgres:test@localhost:5432/openshorts_test
     steps:
@@ -28,6 +37,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
       # Everything the collected tests import at module level, WITHOUT the
       # heavy ML stack (torch/ultralytics/mediapipe/faster-whisper) — the
       # pipeline modules import those lazily behind their feature gates, and
@@ -35,13 +47,29 @@ jobs:
       # modules, fastapi/boto3/PyJWT/python-multipart cover importing app.py
       # for the MCP endpoint tests, google-genai covers gemini_worker, asyncpg
       # reaches the Postgres service.
+      # The billing extras (stripe, authlib, maxminddb...) too: without them
+      # the Stripe webhook, checkout, invoice and GDPR-erasure tests skipped
+      # silently. Versions held to the image's lock (-c), so CI tests what
+      # ships rather than whatever is newest.
       - name: Install test dependencies
         run: >
-          pip install pytest pillow httpx pydantic sqlalchemy greenlet numpy
+          uv pip install --system -c requirements-cpu.lock -r requirements-billing.txt
+          pytest pytest-xdist pillow httpx pydantic sqlalchemy greenlet numpy scipy
           opencv-python-headless python-dotenv google-genai fastapi boto3
           PyJWT email-validator python-multipart asyncpg
       - name: Run tests
-        run: pytest tests/ -v
+        shell: bash
+        run: |
+          set -o pipefail
+          pytest tests/ -v -rs -n 2 --dist loadfile | tee pytest.log
+      # A billing test that skips because its module cannot be imported is a
+      # gap, not a pass.
+      - name: No billing test skipped for a missing module
+        shell: bash
+        run: |
+          if grep -E "could not import '(cloud\.billing|stripe|authlib|maxminddb)'" pytest.log; then
+            echo "Billing tests were skipped: install their dependencies."; exit 1
+          fi
 
   frontend-build:
     runs-on: ubuntu-latest
@@ -57,5 +85,9 @@ jobs:
           cache-dependency-path: dashboard/package-lock.json
       - name: Install dependencies
         run: npm ci
+      - name: Lint
+        run: npm run lint
+      - name: Editor timeline regressions
+        run: npm test
       - name: Build
         run: npm run build

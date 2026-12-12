@@ -97,6 +97,14 @@ class TestSelfHostStaysOpen:
         assert _get("/api/source/nobody-home").status_code == 404
 
 
+    def test_source_swept_between_lookup_and_send_is_a_404(self, job, monkeypatch):
+        # _locate_source found it, then the retention sweep removed it: Starlette
+        # would raise RuntimeError("File at path ... does not exist") -> 500.
+        gone = str(job / "swept.mp4")
+        monkeypatch.setattr(app_module, "_locate_source", lambda _jid: gone)
+        assert _get(f"/api/source/{JOB_ID}").status_code == 404
+
+
 class TestSignature:
     def test_binds_the_job_and_the_expiry(self):
         exp = int(time.time()) + 60
@@ -205,11 +213,48 @@ class TestSourceUrlNeverMintsBlind:
         assert _get("/api/source-url/nobody-home").status_code == 404
 
     def test_cloud_still_serves_the_owner(self, job, monkeypatch):
-        # The job fixture stamps user_id None (self-host style), which
-        # _assert_job_owner treats as "nothing to check", so this proves the
-        # refusal above is about the missing record and not a blanket block.
+        # The owner gets the link: the refusal above is about the missing
+        # record, not a blanket block.
+        from types import SimpleNamespace
         monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
         monkeypatch.setattr(app_module, "_signed_source_url", lambda j: f"/signed/{j}")
+        app_module.jobs[JOB_ID]["user_id"] = "owner-1"
+
+        async def owner(request):
+            return SimpleNamespace(id="owner-1")
+        monkeypatch.setattr(app_module, "_user_from_request", owner)
         r = _get(f"/api/source-url/{JOB_ID}")
         assert r.status_code == 200
         assert r.json()["url"] == f"/signed/{JOB_ID}"
+
+    def test_cloud_refuses_an_ownerless_job(self, job, monkeypatch):
+        # B-07: a record with no user_id (a manifest resumed without it) and
+        # no owner on disk or in the database is nobody's: no link for anyone.
+        monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+        monkeypatch.setattr(app_module, "_signed_source_url", lambda j: f"/signed/{j}")
+
+        async def nobody(kind, segment):
+            return None
+        monkeypatch.setattr(app_module, "_media_owner", nobody)
+        assert _get(f"/api/source-url/{JOB_ID}").status_code == 404
+
+    def test_cloud_finds_the_owner_of_an_ownerless_record_on_disk(self, job, monkeypatch):
+        from types import SimpleNamespace
+        monkeypatch.setattr(app_module, "BILLING_ENABLED", True)
+        monkeypatch.setattr(app_module, "_signed_source_url", lambda j: f"/signed/{j}")
+
+        asked = []
+
+        async def from_disk(kind, segment):
+            asked.append(segment)
+            return "owner-1"
+        caller = SimpleNamespace(id="someone-else")
+
+        async def who(request):
+            return caller
+        monkeypatch.setattr(app_module, "_media_owner", from_disk)
+        monkeypatch.setattr(app_module, "_user_from_request", who)
+        assert _get(f"/api/source-url/{JOB_ID}").status_code == 404
+        assert JOB_ID in asked
+        caller.id = "owner-1"
+        assert _get(f"/api/source-url/{JOB_ID}").status_code == 200

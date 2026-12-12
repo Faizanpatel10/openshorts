@@ -13,7 +13,6 @@ from ffmpeg_utils import (
     QUALITY_FAST,
     blurred_backdrop,
     mark_ai_generated,
-    reset_encoder_cache,
     video_encode_args,
 )
 
@@ -22,10 +21,11 @@ from ffmpeg_utils import (
 def _clean_encoder_state(monkeypatch):
     monkeypatch.delenv("FFMPEG_ENCODER", raising=False)
     monkeypatch.delenv("X264_PRESET", raising=False)
+    monkeypatch.delenv("CLIP_EXPORT_DETAIL", raising=False)
     monkeypatch.setattr(ffmpeg_utils, "_gpu_cut_sources", {})
-    reset_encoder_cache()
-    yield
-    reset_encoder_cache()
+    monkeypatch.setattr(ffmpeg_utils, "_nvenc_ok", None)
+    monkeypatch.setattr(ffmpeg_utils, "_nvenc_reprobe_at", None)
+    monkeypatch.setattr(ffmpeg_utils, "_announced", False)
 
 
 def test_default_args_pin_historical_x264_settings():
@@ -50,12 +50,22 @@ def test_a_deployment_can_pick_a_faster_x264_preset(monkeypatch):
     monkeypatch.setenv("X264_PRESET", "veryfast")
     monkeypatch.setenv("FFMPEG_ENCODER", "nvenc")
     monkeypatch.setattr(ffmpeg_utils, "_probe_nvenc", lambda: True)
-    assert video_encode_args(QUALITY)[:4] == ["-c:v", "h264_nvenc", "-preset", "p3"]
+    assert video_encode_args(QUALITY)[:4] == ["-c:v", "h264_nvenc", "-preset", "p1"]
 
 
 def test_unknown_tier_raises():
     with pytest.raises(ValueError):
         video_encode_args("ultra")
+
+
+def test_higher_detail_applies_to_delivery_on_both_encoders(monkeypatch):
+    monkeypatch.setenv("CLIP_EXPORT_DETAIL", "1")
+    assert video_encode_args(DELIVERY)[-2:] == ["-crf", "16"]
+    assert video_encode_args(INTERMEDIATE)[-2:] == ["-crf", "18"]
+    monkeypatch.setenv("FFMPEG_ENCODER", "nvenc")
+    monkeypatch.setattr(ffmpeg_utils, "_probe_nvenc", lambda: True)
+    args = video_encode_args(DELIVERY)
+    assert args[args.index("-cq") + 1] == "23"
 
 
 def test_nvenc_mode_uses_nvenc_when_probe_passes(monkeypatch):
@@ -292,6 +302,33 @@ def test_intermediate_on_nvenc_is_the_cheap_preset(monkeypatch):
 def test_cut_uses_the_intermediate_tier(_cut):
     cmd = _cut([(0, 5_000_000, "")]).commands[0]
     assert cmd[cmd.index("-preset") + 1] == "p1"
+
+
+
+# --- the cut's keyframes: the layout checks seek into it once per sample ---
+
+def test_the_cut_has_a_keyframe_a_second(_cut, monkeypatch):
+    _gpu_source(monkeypatch, "h264,yuv420p")
+    cmd = _cut([(0, 5_000_000, "")]).commands[0]
+    assert "-hwaccel" in cmd and cmd[cmd.index("-g") + 1] == "30"
+    assert cmd.index("-g") < cmd.index("-c:a")              # an option of the video encode
+    _gpu_source(monkeypatch, "hevc,yuv420p10le")            # the CPU decode cuts the same way
+    cmd = _cut([(0, 5_000_000, "")]).commands[0]
+    assert "-hwaccel" not in cmd and cmd[cmd.index("-g") + 1] == "30"
+
+
+def test_the_cut_spacing_is_a_setting(_cut, monkeypatch):
+    monkeypatch.setenv("CUT_GOP", "60")
+    assert ffmpeg_utils.cut_gop_args() == ["-g", "60"]
+    monkeypatch.setenv("CUT_GOP", "0")                      # the encoder's own spacing
+    assert "-g" not in _cut([(0, 5_000_000, "")]).commands[0]
+    monkeypatch.setenv("CUT_GOP", "soon")
+    assert ffmpeg_utils.cut_gop() == 30
+
+
+def test_only_the_cut_is_spaced_that_way():
+    for tier in (QUALITY, QUALITY_FAST, DELIVERY, INTERMEDIATE):
+        assert "-g" not in video_encode_args(tier)          # what is delivered keeps the encoder's
 
 
 # --- bin/ffmpeg: the thread cap every ffmpeg of the image goes through ---
